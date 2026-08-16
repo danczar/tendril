@@ -3,26 +3,40 @@ use std::path::{Path, PathBuf};
 use crate::config::OutputFormat;
 use crate::error::AudioError;
 
-use super::loudnorm::{self, LoudnormMeasurement};
-
 /// Codec arguments for each output format.
+///
+/// The lossless formats are pinned to 16-bit. Without an explicit sample
+/// format ffmpeg inherits the input's, which would silently promote outputs
+/// to 24-bit whenever the source is deeper — the normalized intermediate is
+/// 24-bit precisely so gain isn't requantized before Demucs, and that depth
+/// has no business leaking into the delivered files. ffmpeg's resampler
+/// applies triangular dither on the 24→16 reduction by default.
+///
+/// The lossy formats take no sample-format argument: their encoders pick
+/// their own internal representation and bit depth is meaningless there.
 pub(crate) const fn codec_args(format: OutputFormat) -> &'static [&'static str] {
     match format {
-        OutputFormat::Wav => &[],
-        OutputFormat::Flac => &["-c:a", "flac", "-compression_level", "0"],
+        OutputFormat::Wav => &["-c:a", "pcm_s16le"],
+        OutputFormat::Flac => &[
+            "-c:a",
+            "flac",
+            "-sample_fmt",
+            "s16",
+            "-compression_level",
+            "0",
+        ],
         OutputFormat::Mp3 => &["-c:a", "libmp3lame", "-q:a", "0"],
         OutputFormat::Aac => &["-c:a", "aac", "-b:a", "320k"],
     }
 }
 
-/// Convert an audio file to the target format, two-pass loudness-normalized
-/// to `target_lufs`.
+/// Convert an audio file to the target format, deriving the output filename
+/// from the input's stem.
 pub async fn convert(
     ffmpeg_bin: &Path,
     input: &Path,
     format: OutputFormat,
     output_dir: &Path,
-    target_lufs: f32,
 ) -> Result<PathBuf, AudioError> {
     let stem = input
         .file_stem()
@@ -30,38 +44,28 @@ pub async fn convert(
         .unwrap_or("output");
 
     let output_path = output_dir.join(format!("{stem}.{}", format.extension()));
-    convert_to(ffmpeg_bin, input, format, &output_path, target_lufs).await
+    convert_to(ffmpeg_bin, input, format, &output_path).await
 }
 
 /// Convert an audio file to the target format, writing to an explicit output
-/// path. Runs two-pass loudnorm (measure → linear apply) for mastering-grade
-/// accuracy; falls back to single-pass if measurement parsing fails (silent
-/// input, ffmpeg version drift, etc.).
+/// path.
+///
+/// This is a straight transcode with no gain applied. Loudness is handled
+/// exactly once, on the source, by [`super::normalize::normalize`] — every
+/// input reaching this function is already downstream of that pass, so
+/// touching gain here would re-normalize each stem in isolation and destroy
+/// the mix balance.
 pub async fn convert_to(
     ffmpeg_bin: &Path,
     input: &Path,
     format: OutputFormat,
     output_path: &Path,
-    target_lufs: f32,
 ) -> Result<PathBuf, AudioError> {
-    let measurement = measure(ffmpeg_bin, input, target_lufs).await;
-    let filter = match &measurement {
-        Some(m) => loudnorm::apply_filter(target_lufs, m),
-        None => {
-            tracing::warn!(
-                "loudnorm measurement failed for {}; falling back to single-pass",
-                input.display()
-            );
-            loudnorm::loudnorm_filter(target_lufs)
-        }
-    };
-
     let output = tokio::process::Command::new(ffmpeg_bin)
         .arg("-y")
         .arg("-i")
         .arg(input)
         .arg("-vn")
-        .args(["-af", &filter])
         .args(codec_args(format))
         .arg(output_path)
         .output()
@@ -81,21 +85,48 @@ pub async fn convert_to(
     Ok(output_path.to_path_buf())
 }
 
-/// Pass-1: run loudnorm in measure-only mode and parse the JSON summary.
-/// Output is discarded via `-f null -`.
-async fn measure(ffmpeg_bin: &Path, input: &Path, target_lufs: f32) -> Option<LoudnormMeasurement> {
-    let filter = loudnorm::measure_filter(target_lufs);
-    let out = tokio::process::Command::new(ffmpeg_bin)
-        .arg("-i")
-        .arg(input)
-        .arg("-vn")
-        .args(["-af", &filter])
-        .args(["-f", "null", "-"])
-        .output()
-        .await
-        .ok()?;
-    if !out.status.success() {
-        return None;
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lossless_formats_are_pinned_to_16_bit() {
+        // Without these, ffmpeg inherits the 24-bit normalized intermediate's
+        // depth and silently ships 24-bit files.
+        assert!(codec_args(OutputFormat::Wav).contains(&"pcm_s16le"));
+        let flac = codec_args(OutputFormat::Flac);
+        assert!(
+            flac.contains(&"-sample_fmt") && flac.contains(&"s16"),
+            "got: {flac:?}"
+        );
     }
-    loudnorm::parse_measurement(&String::from_utf8_lossy(&out.stderr))
+
+    #[test]
+    fn lossy_formats_do_not_set_a_sample_format() {
+        for format in [OutputFormat::Mp3, OutputFormat::Aac] {
+            let args = codec_args(format);
+            assert!(
+                !args.contains(&"-sample_fmt"),
+                "{format:?} encoder picks its own format, got: {args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_codec_args_apply_gain() {
+        // Loudness is normalize()'s job and happens exactly once, upstream.
+        for format in [
+            OutputFormat::Wav,
+            OutputFormat::Flac,
+            OutputFormat::Mp3,
+            OutputFormat::Aac,
+        ] {
+            for arg in codec_args(format) {
+                assert!(
+                    !arg.contains("loudnorm") && !arg.contains("volume"),
+                    "{format:?} must not apply gain, got: {arg}"
+                );
+            }
+        }
+    }
 }

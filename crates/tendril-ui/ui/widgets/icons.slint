@@ -191,6 +191,34 @@ export component IconUpdate inherits Rectangle {
     }
 }
 
+// Circular arrow with the gap and arrowhead at the top right — the retry
+// affordance on a failed queue item.
+export component IconRetry inherits Rectangle {
+    in property <color> icon-color: Theme.text-tertiary;
+    width: 18px;
+    height: 18px;
+
+    Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        stroke: root.icon-color;
+        stroke-width: 2px;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+
+        // Open circle, centered (12,12) r=7, broken at the top right.
+        MoveTo { x: 17; y: 7; }
+        ArcTo { x: 10.8; y: 5.1; radius-x: 7; radius-y: 7; large-arc: true; sweep: true; }
+
+        // Arrowhead closing the gap.
+        MoveTo { x: 12.5; y: 7; }
+        LineTo { x: 17; y: 7; }
+        LineTo { x: 17; y: 2.5; }
+    }
+}
+
 export component IconFolder inherits Rectangle {
     in property <color> icon-color: Theme.accent;
     width: 18px;

@@ -34,6 +34,7 @@ pub fn connect_callbacks(window: &MainWindow, state: SharedState, rt: Handle) {
     connect_search(window, state.clone(), rt.clone());
     connect_enqueue(window, state.clone());
     connect_remove(window, state.clone());
+    connect_retry(window, state.clone());
     connect_open_folder(window, state.clone());
     connect_open_queue_folder(window, state.clone());
     connect_settings(window, state.clone());
@@ -615,6 +616,43 @@ fn connect_remove(window: &MainWindow, state: SharedState) {
         }
         state.queue.remove(job_id as u64);
         tracing::info!("Removed job {job_id}");
+        if let Some(window) = weak.upgrade() {
+            apply_queue_to_model(&window, &state.queue, &state.thumbnail_cache);
+        }
+    });
+}
+
+/// Re-queue a failed job by resetting its progress back to `Queued`.
+///
+/// The pipeline runner polls for the first `Queued` job, so flipping the stage
+/// is the whole mechanism — no new job is created and the row keeps its
+/// position, id, and cached thumbnail. The run starts from scratch (including
+/// a fresh download), which is what we want: the previous attempt's
+/// intermediates were swept by the orchestrator's cleanup when it failed.
+fn connect_retry(window: &MainWindow, state: SharedState) {
+    let weak = window.as_weak();
+    window.on_retry_job(move |job_id| {
+        let state = state.lock().unwrap();
+        let Some(job) = state.queue.iter().find(|j| j.id == job_id as u64) else {
+            return;
+        };
+
+        // Only failed jobs are retryable. The UI only draws the button on
+        // failed rows, but a stale click could arrive after the stage moved on.
+        if job.progress_rx.borrow().stage != PipelineStage::Failed {
+            return;
+        }
+
+        // Clear any stale cancel flag so the fresh run isn't aborted on its
+        // first `check_cancelled`.
+        let _ = job.cancel_tx.send(false);
+        let _ = job.progress_tx.send(tendril_core::progress::ProgressEvent {
+            stage: PipelineStage::Queued,
+            fraction: 0.0,
+            message: String::new(),
+        });
+
+        tracing::info!("Retrying job {job_id}: {}", job.source.display_name());
         if let Some(window) = weak.upgrade() {
             apply_queue_to_model(&window, &state.queue, &state.thumbnail_cache);
         }
