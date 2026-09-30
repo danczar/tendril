@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!--
+    Tendril app icon. The vine and leaf are the exact paths of `IconTendril`
+    in widgets/icons.slint (24-unit viewbox), scaled onto a macOS-grid tile
+    (824px rounded square, 100px margin). Colors are Theme tokens: accent
+    #5cb896 on the bg-elevated/bg-base range.
+
+    Regenerate the PNGs with: scripts/render-icon.sh
+  -->
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2d2c27"/>
+      <stop offset="1" stop-color="#161512"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.5" cy="0.46" r="0.5">
+      <stop offset="0" stop-color="#5cb896" stop-opacity="0.16"/>
+      <stop offset="1" stop-color="#5cb896" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.14"/>
+      <stop offset="1" stop-color="#ffffff" stop-opacity="0.02"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Tile -->
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#tile)"/>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#glow)"/>
+  <rect x="101.5" y="101.5" width="821" height="821" rx="183.5" fill="none"
+        stroke="url(#rim)" stroke-width="3"/>
+
+  <!-- Mark: IconTendril's 24-unit viewbox, scaled 30x and centered -->
+  <g transform="translate(122 129.5) scale(30)" stroke="#5cb896"
+     stroke-linecap="round" stroke-linejoin="round">
+    <!-- Main vine: grows up from the bottom, curls right -->
+    <path fill="none" stroke-width="1.8"
+          d="M6 22 C6 19 6 16 6 14 C6 10 9 7 14 6 C16 5 18 3.5 19 4 C20 4.5 19 6.5 17 7"/>
+    <!-- Leaf branching off mid-stem -->
+    <path fill="#5cb896" fill-opacity="0.4" stroke-width="1.2"
+          d="M8 13 C10 11 13 10 14 10 C13 12 10 13 8 13"/>
+  </g>
+</svg>
