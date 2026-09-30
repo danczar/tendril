@@ -6,16 +6,13 @@ ICON_SRC="$ROOT/crates/tendril-ui/ui/tendril-icon-1024.png"
 APP_DIR="$ROOT/target/bundle/Tendril.app"
 CONTENTS="$APP_DIR/Contents"
 
-echo "==> Building release binaries (arm64 + x86_64)..."
+# Apple Silicon only: PyTorch stopped shipping Intel macOS wheels after 2.2,
+# so the managed demucs environment can't be installed on Intel Macs.
+echo "==> Building release binary (arm64)..."
 cargo build --release --target aarch64-apple-darwin
-cargo build --release --target x86_64-apple-darwin
 
-echo "==> Creating universal binary..."
 mkdir -p "$CONTENTS/MacOS"
-lipo -create \
-    "$ROOT/target/aarch64-apple-darwin/release/Tendril" \
-    "$ROOT/target/x86_64-apple-darwin/release/Tendril" \
-    -output "$CONTENTS/MacOS/Tendril"
+cp "$ROOT/target/aarch64-apple-darwin/release/Tendril" "$CONTENTS/MacOS/Tendril"
 
 echo "==> Generating .icns from tendril-icon-1024.png..."
 ICONSET=$(mktemp -d)/tendril.iconset

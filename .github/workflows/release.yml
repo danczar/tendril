@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   macos:
-    name: macOS (universal)
+    name: macOS (Apple Silicon)
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -18,7 +18,7 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-apple-darwin,x86_64-apple-darwin
+          targets: aarch64-apple-darwin
 
       - name: Cache cargo
         uses: actions/cache@v4
@@ -33,7 +33,9 @@ jobs:
         run: ./scripts/bundle-macos.sh
 
       - name: Zip app bundle
-        run: cd target/bundle && zip -r Tendril-macos.zip Tendril.app
+        # ditto, not zip: it preserves the bundle's symlinks, extended
+        # attributes and code signature the way Finder's Archive Utility does.
+        run: cd target/bundle && ditto -c -k --keepParent Tendril.app Tendril-macos.zip
 
       - name: Upload to release
         uses: softprops/action-gh-release@v2

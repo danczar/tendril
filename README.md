@@ -35,13 +35,20 @@ Tendril is a desktop app that splits audio tracks into individual stems using [D
 Download the latest release for your platform from the [GitHub Releases](https://github.com/danczar/tendril/releases) page, or [build from source](#building-from-source).
 
 On first launch, Tendril will automatically download:
-- **ffmpeg** — audio format conversion
+- **ffmpeg** — audio format conversion (skipped if a working system ffmpeg is installed; Tendril never modifies it)
 - **yt-dlp** — YouTube audio downloads
 
 Click the download icon in the app header to install the heavier dependencies:
 - **Python** (standalone, won't touch your system install)
 - **PyTorch** (with CUDA support if an NVIDIA GPU is detected)
 - **Demucs** — stem separation model
+
+How each dependency stays current:
+- **yt-dlp** updates itself in the background, at most once a day, since YouTube changes break old releases.
+- **demucs** shows an update arrow when a new release is out. Updates never change PyTorch; if a new demucs needs a different PyTorch, or fails to load after updating, Tendril stays on (or rolls back to) the working version.
+- **Python**, **PyTorch** and the bundled ffmpeg are fixed per Tendril release. If one is missing or at the wrong version, the panel offers **Install** or **Repair**.
+
+Dependency changes never happen mid-job: an install or update waits for the running job to finish.
 
 Everything is stored in your platform's standard data directory — nothing is installed globally.
 
@@ -84,7 +91,7 @@ If a song has already been processed, the result shows a folder icon instead of 
 
 ### Requirements
 
-- **Rust** 1.88+ ([rustup.rs](https://rustup.rs)) — edition 2024
+- **Rust** 1.90+ ([rustup.rs](https://rustup.rs)) — edition 2024
 - **Platform SDK**: Xcode Command Line Tools on macOS, Visual Studio Build Tools on Windows
 
 ### Build
@@ -127,7 +134,7 @@ tendril/
 | Platform | GPU | Status |
 |---|---|---|
 | macOS (Apple Silicon) | MPS | Supported |
-| macOS (Intel) | CPU | Supported |
+| macOS (Intel) | — | Not supported (no PyTorch builds for Intel Macs) |
 | Windows (x64) | CUDA / CPU | Supported |
 | Linux (x64) | CUDA / CPU | Build from source (CI-checked, no packaged release) |
 

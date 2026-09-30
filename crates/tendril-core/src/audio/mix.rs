@@ -32,7 +32,7 @@ pub async fn create_instrumental(
 ) -> Result<PathBuf, AudioError> {
     let filter = instrumental_filter();
 
-    let output = tokio::process::Command::new(ffmpeg_bin)
+    let output = crate::process::command(ffmpeg_bin)
         .arg("-y")
         .arg("-i")
         .arg(drums)

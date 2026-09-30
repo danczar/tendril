@@ -17,11 +17,25 @@ fn main() -> Result<()> {
 
     let config = tendril_core::config::Config::load(&dirs.config_dir)?;
 
-    // Build shared state
-    let shared = state::create_shared_state(config, dirs);
+    let yt = tendril_core::youtube::search::client(&dirs.cache_dir)?;
 
     // Tokio runtime for async work alongside Slint's event loop
     let rt = tokio::runtime::Runtime::new()?;
+
+    // Probes installed dependencies, then silently fetches missing
+    // ffmpeg/yt-dlp and runs the daily yt-dlp update check.
+    let deps = tendril_core::deps::DepsService::start(dirs.clone(), rt.handle().clone());
+
+    // Build shared state
+    let shared = state::create_shared_state(config, dirs, yt, deps.clone());
+
+    // Slint creates every winit window with `transparent: true`. On macOS 27
+    // that leaves the titlebar and frame unpainted, so the traffic lights float
+    // over whatever is behind the window. We never use window transparency.
+    #[cfg(target_os = "macos")]
+    slint::BackendSelector::new()
+        .with_winit_window_attributes_hook(|attrs| attrs.with_transparent(false))
+        .select()?;
 
     // Create UI
     let window = MainWindow::new()?;
@@ -29,7 +43,7 @@ fn main() -> Result<()> {
 
     // Set initial state from config
     {
-        let state = shared.lock().unwrap();
+        let state = shared.lock();
         window.set_output_dir(state.config.output_dir.display().to_string().into());
         window.set_format_index(match state.config.output_format {
             tendril_core::config::OutputFormat::Wav => 0,
@@ -81,58 +95,15 @@ fn main() -> Result<()> {
         });
     }
 
-    // Populate initial dependency status
-    bridge::init_dep_status(&window, &shared);
-
     // Start pipeline runner (processes queued jobs in background)
     bridge::start_pipeline_runner(shared.clone(), rt.handle().clone(), window.as_weak());
 
     // Start progress timer (refreshes queue UI every 250ms)
     bridge::start_progress_timer(&window, shared.clone());
 
-    // Ensure lightweight dependencies (ffmpeg + yt-dlp) and check demucs status
-    {
-        let weak = window.as_weak();
-        let dirs = shared.lock().unwrap().dirs.clone();
-        rt.spawn(async move {
-            let weak_inner = weak.clone();
-            let _ = slint::invoke_from_event_loop(move || {
-                if let Some(w) = weak_inner.upgrade() {
-                    w.set_status_message("Checking dependencies...".into());
-                }
-            });
-
-            let mgr = tendril_core::deps::DependencyManager::new(&dirs);
-
-            // Download lightweight deps silently
-            if let Err(e) = mgr.ensure_lightweight().await {
-                tracing::error!("Lightweight dependency setup failed: {e}");
-            }
-
-            // Repopulate the dep list after the silent install — the
-            // synchronous `init_dep_status` call before this task ran
-            // off any stale yt-dlp version cached in versions.json.
-            let statuses = mgr.check_status();
-            let demucs_ready = mgr.is_demucs_ready();
-            let _ = slint::invoke_from_event_loop(move || {
-                if let Some(w) = weak.upgrade() {
-                    w.set_dep_items(bridge::dep_status_model(&statuses));
-                    w.set_deps_all_installed(
-                        statuses
-                            .iter()
-                            .all(|s| s.state != tendril_core::deps::DepState::Missing),
-                    );
-                    if demucs_ready {
-                        w.set_status_message("Ready".into());
-                    } else {
-                        w.set_status_message(
-                            "Dependencies missing — click \u{2B07} to set up".into(),
-                        );
-                    }
-                }
-            });
-        });
-    }
+    // Mirror dependency state into the UI for the rest of the session.
+    window.set_status_message("Checking dependencies...".into());
+    bridge::start_deps_watcher(&deps, rt.handle(), window.as_weak());
 
     // Run the Slint event loop (blocks until window is closed)
     window.run()?;
@@ -146,7 +117,7 @@ fn main() -> Result<()> {
 /// that have no console).
 ///
 /// Levels:
-/// - stderr defaults to `tendril=info`. Passing `debug` / `-v` / `--verbose`
+/// - stderr defaults to info for both crates. Passing `debug` / `-v` / `--verbose`
 ///   on the command line, or setting `RUST_LOG`, raises it to debug across the
 ///   tendril crates (including yt-dlp and pip output).
 /// - the file always captures debug-level detail regardless, so a failed
@@ -154,7 +125,11 @@ fn main() -> Result<()> {
 fn init_logging(dirs: &tendril_core::dirs::AppDirs) {
     use tracing_subscriber::{EnvFilter, fmt, prelude::*};
 
-    const DEBUG_DIRECTIVES: &str = "tendril_core=debug,tendril_ui=debug,deps=debug";
+    // The UI crate's binary is named `Tendril`, so its events carry targets
+    // like `Tendril::bridge` — not `tendril_ui`. Targets match by
+    // case-sensitive prefix, so the bin needs its own directive or every
+    // UI-side event (job failures, dep update errors) is filtered out.
+    const DEBUG_DIRECTIVES: &str = "Tendril=debug,tendril_core=debug,deps=debug";
 
     let debug_flag = std::env::args()
         .skip(1)
@@ -162,7 +137,7 @@ fn init_logging(dirs: &tendril_core::dirs::AppDirs) {
     let stderr_default = if debug_flag {
         DEBUG_DIRECTIVES
     } else {
-        "tendril=info"
+        "Tendril=info,tendril_core=info"
     };
 
     let stderr_layer = fmt::layer().with_writer(std::io::stderr).with_filter(
@@ -174,9 +149,11 @@ fn init_logging(dirs: &tendril_core::dirs::AppDirs) {
         let filter = EnvFilter::new(
             std::env::var("RUST_LOG").unwrap_or_else(|_| DEBUG_DIRECTIVES.to_string()),
         );
+        // `Arc<File>` writes through a shared handle, so there's no per-event
+        // `try_clone` that could fail (and panic) when file descriptors run out.
         fmt::layer()
             .with_ansi(false)
-            .with_writer(move || file.try_clone().expect("clone log file handle"))
+            .with_writer(std::sync::Arc::new(file))
             .with_filter(filter)
     });
     let logging_to_file = file_layer.is_some();

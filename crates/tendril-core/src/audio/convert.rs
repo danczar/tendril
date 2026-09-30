@@ -61,7 +61,7 @@ pub async fn convert_to(
     format: OutputFormat,
     output_path: &Path,
 ) -> Result<PathBuf, AudioError> {
-    let output = tokio::process::Command::new(ffmpeg_bin)
+    let output = crate::process::command(ffmpeg_bin)
         .arg("-y")
         .arg("-i")
         .arg(input)

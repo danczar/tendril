@@ -6,6 +6,7 @@ use std::sync::atomic::Ordering;
 use slint::{ComponentHandle, Model};
 use tokio::runtime::Handle;
 
+use tendril_core::deps::{Activity, Dep, DepState, DependencyStatus, DepsService, DepsSnapshot};
 use tendril_core::pipeline::orchestrator::PipelineContext;
 use tendril_core::progress::PipelineStage;
 
@@ -38,9 +39,7 @@ pub fn connect_callbacks(window: &MainWindow, state: SharedState, rt: Handle) {
     connect_open_folder(window, state.clone());
     connect_open_queue_folder(window, state.clone());
     connect_settings(window, state.clone());
-    connect_deps(window, state.clone(), rt.clone());
-    connect_check_deps(window, state.clone(), rt.clone());
-    connect_update_all_deps(window, state.clone(), rt.clone());
+    connect_deps(window, state.clone());
     connect_browse_output(window, state.clone());
     connect_file_dropped(window, state, rt);
 }
@@ -106,25 +105,13 @@ fn apply_queue_to_model(
     }
 }
 
-/// Populate initial dependency status on the UI.
-pub fn init_dep_status(window: &MainWindow, state: &SharedState) {
-    let s = state.lock().unwrap();
-    let mgr = tendril_core::deps::DependencyManager::new(&s.dirs);
-    let statuses = mgr.check_status();
-    let all_installed = statuses
-        .iter()
-        .all(|s| s.state != tendril_core::deps::DepState::Missing);
-    window.set_dep_items(dep_status_model(&statuses));
-    window.set_deps_all_installed(all_installed);
-}
-
 /// Start the background pipeline runner that processes queued jobs.
 pub fn start_pipeline_runner(state: SharedState, rt: Handle, weak: slint::Weak<MainWindow>) {
     rt.spawn(async move {
         loop {
             // Find the first Queued job
             let job_info = {
-                let s = state.lock().unwrap();
+                let s = state.lock();
                 let found = s
                     .queue
                     .iter()
@@ -142,15 +129,23 @@ pub fn start_pipeline_runner(state: SharedState, rt: Handle, weak: slint::Weak<M
             if let Some((job_id, source, progress_tx, cancel_rx)) = job_info {
                 tracing::info!("Processing job {job_id}: {}", source.display_name());
 
-                // Build pipeline context from current state
-                let ctx = {
-                    let s = state.lock().unwrap();
-                    PipelineContext {
+                // Hold the dependency gate for the whole job so nothing is
+                // installed or updated under it. Waits out any dependency
+                // operation already running.
+                let deps = state.lock().deps.clone();
+                let _deps_guard = deps.job_guard().await;
+
+                // Build pipeline context from current state. ffmpeg is
+                // resolved afterwards: it runs `ffmpeg -version` probes, and
+                // holding the state lock meanwhile stalls the UI thread.
+                let (mut ctx, dirs) = {
+                    let s = state.lock();
+                    let ctx = PipelineContext {
                         ytdlp_bin: s
                             .dirs
                             .bin_dir()
                             .join(tendril_core::deps::ytdlp_binary_name()),
-                        ffmpeg_bin: resolve_ffmpeg(&s.dirs),
+                        ffmpeg_bin: std::path::PathBuf::new(),
                         python_bin: s.dirs.python_bin(),
                         models_dir: s.dirs.models_dir(),
                         cache_dir: s.dirs.cache_dir.clone(),
@@ -161,16 +156,22 @@ pub fn start_pipeline_runner(state: SharedState, rt: Handle, weak: slint::Weak<M
                         preserve_full_mix: s.config.preserve_full_mix,
                         create_instrumental: s.config.create_instrumental,
                         target_lufs: s.config.target_lufs,
-                    }
+                    };
+                    (ctx, s.dirs.clone())
                 };
+                ctx.ffmpeg_bin = resolve_ffmpeg_blocking(dirs).await;
 
-                let result = tendril_core::pipeline::orchestrator::run(
-                    &ctx,
-                    source,
-                    progress_tx.clone(),
-                    cancel_rx,
-                )
-                .await;
+                let result = if deps.ready().await {
+                    tendril_core::pipeline::orchestrator::run(
+                        &ctx,
+                        source,
+                        progress_tx.clone(),
+                        cancel_rx,
+                    )
+                    .await
+                } else {
+                    Err(tendril_core::error::PipelineError::DependenciesMissing)
+                };
 
                 match &result {
                     Ok(()) => {}
@@ -197,7 +198,7 @@ pub fn start_pipeline_runner(state: SharedState, rt: Handle, weak: slint::Weak<M
                 let weak_c = weak.clone();
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(window) = weak_c.upgrade() {
-                        let s = state_c.lock().unwrap();
+                        let s = state_c.lock();
                         apply_queue_to_model(&window, &s.queue, &s.thumbnail_cache);
                     }
                 });
@@ -228,7 +229,7 @@ pub fn start_progress_timer(window: &MainWindow, state: SharedState) {
         std::time::Duration::from_millis(250),
         move || {
             let Some(window) = weak.upgrade() else { return };
-            let s = state.lock().unwrap();
+            let s = state.lock();
             if s.queue.is_empty() {
                 return;
             }
@@ -351,7 +352,7 @@ fn connect_search(window: &MainWindow, state: SharedState, rt: Handle) {
 /// Increment the search-generation counter so any in-flight search or
 /// thumbnail-fetch task with an older generation will skip its mutations.
 fn bump_search_generation(state: &SharedState) {
-    let s = state.lock().unwrap();
+    let s = state.lock();
     s.search_generation.fetch_add(1, Ordering::SeqCst);
 }
 
@@ -359,10 +360,10 @@ fn perform_search(query: String, state: SharedState, weak: slint::Weak<MainWindo
     // Bump the generation: any in-flight search or thumbnail fetch with an
     // older token will see this new value and bail out before mutating
     // shared state or the UI.
-    let (my_gen, gen_counter) = {
-        let s = state.lock().unwrap();
+    let (my_gen, gen_counter, yt) = {
+        let s = state.lock();
         let new_gen = s.search_generation.fetch_add(1, Ordering::SeqCst) + 1;
-        (new_gen, s.search_generation.clone())
+        (new_gen, s.search_generation.clone(), s.yt.clone())
     };
 
     {
@@ -376,7 +377,7 @@ fn perform_search(query: String, state: SharedState, weak: slint::Weak<MainWindo
 
     rt.spawn(async move {
         tracing::info!("Searching for: {query}");
-        match tendril_core::youtube::search::search(&query).await {
+        match tendril_core::youtube::search::search(&yt, &query).await {
             Ok(results) => {
                 // Drop stale results.
                 if gen_counter.load(Ordering::SeqCst) != my_gen {
@@ -389,14 +390,14 @@ fn perform_search(query: String, state: SharedState, weak: slint::Weak<MainWindo
                 // Store results in state (recheck generation under the lock
                 // to avoid racing a concurrent newer search).
                 {
-                    let mut s = state.lock().unwrap();
+                    let mut s = state.lock();
                     if s.search_generation.load(Ordering::SeqCst) != my_gen {
                         return;
                     }
                     s.search_results = results.clone();
                 }
 
-                let output_dir = { state.lock().unwrap().config.output_dir.clone() };
+                let output_dir = { state.lock().config.output_dir.clone() };
 
                 let weak_inner = weak.clone();
                 let gen_for_ui = gen_counter.clone();
@@ -459,7 +460,7 @@ async fn fetch_thumbnails(
     // Snapshot the batch under the lock with a generation check so we don't
     // index into a freshly-replaced search_results.
     let batch: Vec<_> = {
-        let s = state.lock().unwrap();
+        let s = state.lock();
         if s.search_generation.load(Ordering::SeqCst) != my_gen {
             return;
         }
@@ -493,7 +494,7 @@ async fn fetch_thumbnails(
     // Cache (still useful even if we don't push to UI — the bytes are keyed
     // by video_id, not row index, so they remain correct).
     {
-        let mut s = state.lock().unwrap();
+        let mut s = state.lock();
         if s.search_generation.load(Ordering::SeqCst) != my_gen {
             return;
         }
@@ -551,17 +552,16 @@ async fn fetch_thumbnails(
 
 fn connect_enqueue(window: &MainWindow, state: SharedState) {
     let weak = window.as_weak();
-    window.on_enqueue_result(move |idx| {
-        let mut state = state.lock().unwrap();
-        if let Some(result) = state.search_results.get(idx as usize) {
-            let title = if result.channel.is_empty() {
-                result.title.clone()
-            } else {
-                format!("{} - {}", result.channel, result.title)
-            };
+    window.on_enqueue_result(move |idx, video_id| {
+        let mut state = state.lock();
+        if let Some(result) = state
+            .search_results
+            .iter()
+            .find(|r| r.video_id == video_id.as_str())
+        {
             let source = tendril_core::pipeline::job::JobSource::Youtube {
                 video_id: result.video_id.clone(),
-                title,
+                title: result.job_title(),
             };
             let id = state.queue.enqueue(source);
             tracing::info!("Enqueued job {id}");
@@ -609,7 +609,7 @@ fn connect_enqueue(window: &MainWindow, state: SharedState) {
 fn connect_remove(window: &MainWindow, state: SharedState) {
     let weak = window.as_weak();
     window.on_remove_job(move |job_id| {
-        let mut state = state.lock().unwrap();
+        let mut state = state.lock();
         // Signal cancellation before removing (stops running subprocess)
         if let Some(job) = state.queue.iter().find(|j| j.id == job_id as u64) {
             let _ = job.cancel_tx.send(true);
@@ -632,7 +632,7 @@ fn connect_remove(window: &MainWindow, state: SharedState) {
 fn connect_retry(window: &MainWindow, state: SharedState) {
     let weak = window.as_weak();
     window.on_retry_job(move |job_id| {
-        let state = state.lock().unwrap();
+        let state = state.lock();
         let Some(job) = state.queue.iter().find(|j| j.id == job_id as u64) else {
             return;
         };
@@ -660,11 +660,15 @@ fn connect_retry(window: &MainWindow, state: SharedState) {
 }
 
 fn connect_open_folder(window: &MainWindow, state: SharedState) {
-    window.on_open_result_folder(move |idx| {
-        let s = state.lock().unwrap();
-        if let Some(result) = s.search_results.get(idx as usize) {
+    window.on_open_result_folder(move |video_id| {
+        let s = state.lock();
+        if let Some(result) = s
+            .search_results
+            .iter()
+            .find(|r| r.video_id == video_id.as_str())
+        {
             let folder = tendril_core::pipeline::job::output_folder_name(
-                &result.title,
+                &result.job_title(),
                 Some(&result.video_id),
             );
             let path = s.config.output_dir.join(&folder);
@@ -678,7 +682,7 @@ fn connect_open_folder(window: &MainWindow, state: SharedState) {
 
 fn connect_open_queue_folder(window: &MainWindow, state: SharedState) {
     window.on_open_queue_folder(move |job_id| {
-        let s = state.lock().unwrap();
+        let s = state.lock();
         let Some(job) = s.queue.iter().find(|j| j.id == job_id as u64) else {
             return;
         };
@@ -725,7 +729,7 @@ fn connect_settings(window: &MainWindow, state: SharedState) {
     let weak = window.as_weak();
     window.on_settings_changed(move || {
         let Some(w) = weak.upgrade() else { return };
-        let mut s = state.lock().unwrap();
+        let mut s = state.lock();
 
         s.config.output_format = match w.get_format_index() {
             0 => tendril_core::config::OutputFormat::Wav,
@@ -764,254 +768,96 @@ fn short_err(e: impl std::fmt::Display) -> String {
     }
 }
 
-fn connect_deps(window: &MainWindow, state: SharedState, rt: Handle) {
-    // Download all deps
+fn connect_deps(window: &MainWindow, state: SharedState) {
+    let deps = state.lock().deps.clone();
+
     {
-        let state = state.clone();
-        let weak = window.as_weak();
-        let rt = rt.clone();
+        let deps = deps.clone();
+        window.on_install_deps(move || deps.install());
+    }
 
-        window.on_download_deps(move || {
-            let state = state.clone();
-            let weak = weak.clone();
-
-            // Set downloading state
-            if let Some(w) = weak.upgrade() {
-                w.set_deps_downloading(true);
-                w.set_deps_progress(0.0);
-                w.set_deps_status("Starting download...".into());
-            }
-
-            rt.spawn(async move {
-                let dirs = { state.lock().unwrap().dirs.clone() };
-                let mgr = tendril_core::deps::DependencyManager::new(&dirs);
-
-                let (progress_tx, mut progress_rx) =
-                    tokio::sync::watch::channel(tendril_core::deps::DownloadProgress::default());
-
-                // Progress UI updater task
-                let weak_progress = weak.clone();
-                let progress_task = tokio::spawn(async move {
-                    while progress_rx.changed().await.is_ok() {
-                        let p = progress_rx.borrow().clone();
-                        let weak_inner = weak_progress.clone();
-                        let _ = slint::invoke_from_event_loop(move || {
-                            if let Some(w) = weak_inner.upgrade() {
-                                w.set_deps_progress(p.fraction);
-                                w.set_deps_status(p.message.into());
-                            }
-                        });
-                    }
-                });
-
-                let result = mgr.ensure_all(Some(progress_tx)).await;
-                drop(progress_task);
-
-                match result {
-                    Ok(()) => {
-                        // Use check_updates so latest_version / update_available
-                        // get refreshed alongside install state. Without this,
-                        // the modal goes blank after a download completes.
-                        let statuses = mgr.check_updates().await;
-                        let all_installed = statuses
-                            .iter()
-                            .all(|s| s.state != tendril_core::deps::DepState::Missing);
-                        let any_updates = statuses.iter().any(|s| s.update_available);
-                        let _ = slint::invoke_from_event_loop(move || {
-                            if let Some(w) = weak.upgrade() {
-                                w.set_deps_downloading(false);
-                                w.set_dep_items(dep_status_model(&statuses));
-                                w.set_deps_all_installed(all_installed);
-                                w.set_deps_any_updates(any_updates);
-                                w.set_status_message("Ready".into());
-                            }
-                        });
-                    }
-                    Err(e) => {
-                        tracing::error!("Dependency download failed: {e}");
-                        let msg = short_err(&e);
-                        let _ = slint::invoke_from_event_loop(move || {
-                            if let Some(w) = weak.upgrade() {
-                                w.set_deps_downloading(false);
-                                w.set_deps_status(slint::SharedString::from(format!(
-                                    "Failed: {msg}"
-                                )));
-                            }
-                        });
-                    }
-                }
-            });
+    {
+        let deps = deps.clone();
+        window.on_update_dep(move |name| match Dep::from_name(name.as_str()) {
+            Some(dep) => deps.update(dep),
+            None => tracing::warn!("Unknown dependency to update: {name}"),
         });
     }
 
-    // Reveal a dependency's install location in the file browser
     {
-        let state = state.clone();
-        window.on_open_dep_location(move |dep_name| {
-            let dirs = { state.lock().unwrap().dirs.clone() };
-            let mgr = tendril_core::deps::DependencyManager::new(&dirs);
-            if let Some(loc) = mgr
-                .check_status()
-                .into_iter()
-                .find(|d| d.name == dep_name.as_str())
-                .and_then(|d| d.location)
-            {
-                tracing::info!("Revealing {dep_name} at {}", loc.display());
-                reveal_in_file_browser(&loc);
-            }
-        });
+        let deps = deps.clone();
+        window.on_check_deps(move || deps.check_for_updates());
     }
 
-    // Update individual dep
-    {
-        let state = state.clone();
-        let weak = window.as_weak();
-
-        window.on_update_dep(move |dep_name| {
-            let dep_name = dep_name.to_string();
-            let state = state.clone();
-            let weak = weak.clone();
-
-            if let Some(w) = weak.upgrade() {
-                w.set_deps_downloading(true);
-                w.set_deps_progress(0.0);
-                w.set_deps_status(format!("Updating {dep_name}...").into());
-            }
-
-            rt.spawn(async move {
-                let dirs = { state.lock().unwrap().dirs.clone() };
-                let mgr = tendril_core::deps::DependencyManager::new(&dirs);
-
-                let result = match dep_name.as_str() {
-                    "demucs" => mgr.update_demucs().await,
-                    "yt-dlp" => mgr.update_ytdlp().await,
-                    "ffmpeg" => mgr.update_ffmpeg().await,
-                    _ => {
-                        tracing::warn!("Unknown dep to update: {dep_name}");
-                        Ok(())
-                    }
-                };
-
-                match result {
-                    Ok(()) => {
-                        tracing::info!("Updated {dep_name}");
-                        let statuses = mgr.check_status();
-                        let _ = slint::invoke_from_event_loop(move || {
-                            if let Some(w) = weak.upgrade() {
-                                w.set_dep_items(dep_status_model(&statuses));
-                                w.set_deps_downloading(false);
-                                w.set_deps_status("".into());
-                            }
-                        });
-                    }
-                    Err(e) => {
-                        tracing::error!("Failed to update {dep_name}: {e}");
-                        let msg = short_err(&e);
-                        let _ = slint::invoke_from_event_loop(move || {
-                            if let Some(w) = weak.upgrade() {
-                                w.set_deps_downloading(false);
-                                w.set_deps_status(format!("Failed: {msg}").into());
-                            }
-                        });
-                    }
-                }
-            });
-        });
-    }
-}
-
-fn connect_check_deps(window: &MainWindow, state: SharedState, rt: Handle) {
-    let weak = window.as_weak();
-    window.on_check_deps(move || {
-        let state = state.clone();
-        let weak = weak.clone();
-
-        if let Some(w) = weak.upgrade() {
-            w.set_deps_checking(true);
+    // Reveal a dependency's install location in the file browser.
+    window.on_open_dep_location(move |name| {
+        let snap = deps.snapshot();
+        if let Some(loc) = Dep::from_name(name.as_str())
+            .and_then(|d| snap.get(d))
+            .and_then(|s| s.location.clone())
+        {
+            tracing::info!("Revealing {name} at {}", loc.display());
+            reveal_in_file_browser(&loc);
         }
-
-        rt.spawn(async move {
-            let dirs = { state.lock().unwrap().dirs.clone() };
-            let mgr = tendril_core::deps::DependencyManager::new(&dirs);
-            let statuses = mgr.check_updates().await;
-            let any_updates = statuses.iter().any(|s| s.update_available);
-
-            let _ = slint::invoke_from_event_loop(move || {
-                if let Some(w) = weak.upgrade() {
-                    w.set_dep_items(dep_status_model(&statuses));
-                    w.set_deps_checking(false);
-                    w.set_deps_any_updates(any_updates);
-                }
-            });
-        });
     });
 }
 
-fn connect_update_all_deps(window: &MainWindow, state: SharedState, rt: Handle) {
-    let weak = window.as_weak();
-    window.on_update_all_deps(move || {
-        let state = state.clone();
-        let weak = weak.clone();
-
-        if let Some(w) = weak.upgrade() {
-            w.set_deps_downloading(true);
-            w.set_deps_progress(0.0);
-            w.set_deps_status("Updating dependencies...".into());
-        }
-
-        rt.spawn(async move {
-            let dirs = { state.lock().unwrap().dirs.clone() };
-            let mgr = tendril_core::deps::DependencyManager::new(&dirs);
-
-            // Get current statuses to know what needs updating
-            let statuses = mgr.check_updates().await;
-            let updatable: Vec<String> = statuses
-                .iter()
-                .filter(|s| s.update_available)
-                .map(|s| s.name.clone())
-                .collect();
-
-            for name in &updatable {
-                let weak_inner = weak.clone();
-                let msg = format!("Updating {}...", name);
-                let _ = slint::invoke_from_event_loop(move || {
-                    if let Some(w) = weak_inner.upgrade() {
-                        w.set_deps_status(msg.into());
-                    }
-                });
-
-                let result = match name.as_str() {
-                    "demucs" => mgr.update_demucs().await,
-                    "yt-dlp" => mgr.update_ytdlp().await,
-                    "ffmpeg" => mgr.update_ffmpeg().await,
-                    _ => Ok(()),
-                };
-                if let Err(e) = result {
-                    tracing::error!("Failed to update {name}: {e}");
-                }
+/// Mirror every dependency snapshot into the window for the rest of the
+/// session. The status bar gets "Ready" / "Dependencies missing" only when
+/// that answer changes, so search messages aren't clobbered.
+pub fn start_deps_watcher(deps: &DepsService, rt: &Handle, weak: slint::Weak<MainWindow>) {
+    let mut rx = deps.subscribe();
+    rt.spawn(async move {
+        let mut last_ready: Option<bool> = None;
+        loop {
+            let snap = rx.borrow_and_update().clone();
+            let ready_msg = (snap.probed && !snap.busy())
+                .then(|| !snap.needs_install())
+                .filter(|ready| last_ready != Some(*ready));
+            if let Some(ready) = ready_msg {
+                last_ready = Some(ready);
             }
 
-            // Re-check after all updates
-            let statuses = mgr.check_updates().await;
-            let any_updates = statuses.iter().any(|s| s.update_available);
-
+            let weak = weak.clone();
             let _ = slint::invoke_from_event_loop(move || {
-                if let Some(w) = weak.upgrade() {
-                    w.set_dep_items(dep_status_model(&statuses));
-                    w.set_deps_downloading(false);
-                    w.set_deps_any_updates(any_updates);
-                    w.set_deps_status("".into());
+                let Some(w) = weak.upgrade() else { return };
+                apply_deps_snapshot(&w, &snap);
+                if let Some(ready) = ready_msg {
+                    w.set_status_message(if ready {
+                        "Ready".into()
+                    } else {
+                        "Dependencies missing \u{2014} click \u{2B07} to set up".into()
+                    });
                 }
             });
-        });
+
+            if rx.changed().await.is_err() {
+                break;
+            }
+        }
     });
+}
+
+fn apply_deps_snapshot(w: &MainWindow, snap: &DepsSnapshot) {
+    w.set_dep_items(dep_status_model(&snap.items));
+    w.set_deps_busy(snap.busy());
+    let (activity, progress) = match &snap.activity {
+        Activity::Idle => (String::new(), 0.0),
+        Activity::Waiting => ("Waiting for the current job to finish...".into(), 0.0),
+        Activity::Working { label, progress } => (label.clone(), *progress),
+    };
+    w.set_deps_activity(activity.into());
+    w.set_deps_progress(progress);
+    w.set_deps_action(snap.install_action().unwrap_or_default().into());
+    w.set_deps_checking(snap.checking);
+    w.set_deps_attention(snap.probed && snap.needs_install());
 }
 
 fn connect_browse_output(window: &MainWindow, state: SharedState) {
     let weak = window.as_weak();
     window.on_browse_output_dir(move || {
         let current = {
-            let s = state.lock().unwrap();
+            let s = state.lock();
             s.config.output_dir.clone()
         };
         let weak = weak.clone();
@@ -1022,7 +868,7 @@ fn connect_browse_output(window: &MainWindow, state: SharedState) {
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(w) = weak.upgrade() {
                         w.set_output_dir(path.display().to_string().into());
-                        let mut s = state.lock().unwrap();
+                        let mut s = state.lock();
                         s.config.output_dir = path;
                         if let Err(e) = s.config.save(&s.dirs.config_dir) {
                             tracing::error!("Failed to save config: {e}");
@@ -1044,27 +890,30 @@ fn connect_file_dropped(window: &MainWindow, state: SharedState, rt: Handle) {
         }
         tracing::info!("Enqueuing dropped file: {}", path.display());
         let cache_key = path.to_string_lossy().to_string();
-        let mut s = state.lock().unwrap();
+        let mut s = state.lock();
         let source = tendril_core::pipeline::job::JobSource::LocalFile { path: path.clone() };
         s.queue.enqueue(source);
         if let Some(w) = weak.upgrade() {
             apply_queue_to_model(&w, &s.queue, &s.thumbnail_cache);
         }
 
-        // Extract album art in background
-        let ffmpeg_bin = resolve_ffmpeg(&s.dirs);
+        // Extract album art in background. ffmpeg is resolved in the task,
+        // not here: the probes would block the UI thread under the lock.
+        let dirs = s.dirs.clone();
+        drop(s);
         let state = state.clone();
         let weak = weak.clone();
         rt.spawn(async move {
+            let ffmpeg_bin = resolve_ffmpeg_blocking(dirs).await;
             if let Some(art) = extract_album_art(&ffmpeg_bin, &path).await {
                 {
-                    let mut s = state.lock().unwrap();
+                    let mut s = state.lock();
                     s.thumbnail_cache.insert(cache_key, art);
                 }
                 // UI will pick it up on next progress timer tick
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(w) = weak.upgrade() {
-                        let s = state.lock().unwrap();
+                        let s = state.lock();
                         apply_queue_to_model(&w, &s.queue, &s.thumbnail_cache);
                     }
                 });
@@ -1078,7 +927,7 @@ async fn extract_album_art(
     ffmpeg_bin: &std::path::Path,
     input: &std::path::Path,
 ) -> Option<Vec<u8>> {
-    let output = tokio::process::Command::new(ffmpeg_bin)
+    let output = tendril_core::process::command(ffmpeg_bin)
         .arg("-i")
         .arg(input)
         .arg("-an")
@@ -1114,60 +963,40 @@ fn display_path(p: &std::path::Path) -> slint::SharedString {
 }
 
 /// Convert dependency statuses to a Slint model.
-pub(crate) fn dep_status_model(
-    statuses: &[tendril_core::deps::DependencyStatus],
-) -> slint::ModelRc<crate::DepItemData> {
+fn dep_status_model(statuses: &[DependencyStatus]) -> slint::ModelRc<crate::DepItemData> {
     let items: Vec<crate::DepItemData> = statuses
         .iter()
         .map(|s| crate::DepItemData {
-            name: s.name.clone().into(),
+            name: s.name().into(),
             version: s.version.clone().unwrap_or_default().into(),
+            required_version: s.required_version.clone().unwrap_or_default().into(),
             latest_version: s.latest_version.clone().unwrap_or_default().into(),
             location: s.location.as_deref().map(display_path).unwrap_or_default(),
             status: match s.state {
-                tendril_core::deps::DepState::Installed => "installed",
-                tendril_core::deps::DepState::System => "system",
-                tendril_core::deps::DepState::Missing => "missing",
+                DepState::Installed => "installed",
+                DepState::System => "system",
+                DepState::Mismatch => "mismatch",
+                DepState::Missing => "missing",
             }
             .into(),
             update_available: s.update_available,
+            error: s.error.as_deref().map(short_err).unwrap_or_default().into(),
         })
         .collect();
     slint::ModelRc::new(slint::VecModel::from(items))
 }
 
-/// Resolve ffmpeg binary path with the same priority as `deps::ffmpeg::ensure`
-/// and `status::check_all`, so the pipeline runs the binary the UI advertises.
-///
-/// macOS/Linux: system PATH > managed > bare name.
-/// Windows: managed > system PATH > bare name (managed shared-build DLLs
-/// are required by torchcodec).
-fn resolve_ffmpeg(dirs: &tendril_core::dirs::AppDirs) -> std::path::PathBuf {
-    let managed = dirs
-        .bin_dir()
-        .join(tendril_core::deps::ffmpeg_binary_name());
-    // Only accept a system ffmpeg that actually runs and has a co-located
-    // ffprobe — otherwise prefer the managed static build. This keeps the
-    // pipeline working on machines whose Homebrew/system ffmpeg is broken.
-    let system = tendril_core::deps::ffmpeg::find_working_system_ffmpeg();
+/// [`resolve_ffmpeg`] on the blocking pool, since it spawns version probes.
+async fn resolve_ffmpeg_blocking(dirs: tendril_core::dirs::AppDirs) -> std::path::PathBuf {
+    tokio::task::spawn_blocking(move || resolve_ffmpeg(&dirs))
+        .await
+        .unwrap_or_else(|_| std::path::PathBuf::from(tendril_core::deps::ffmpeg_binary_name()))
+}
 
-    #[cfg(target_os = "windows")]
-    {
-        if managed.exists() {
-            return managed;
-        }
-        if let Some(s) = system {
-            return s;
-        }
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        if let Some(s) = system {
-            return s;
-        }
-        if managed.exists() {
-            return managed;
-        }
-    }
-    std::path::PathBuf::from(tendril_core::deps::ffmpeg_binary_name())
+/// The ffmpeg the pipeline should run: whatever `deps::ffmpeg::resolve`
+/// picks (the same binary the dependency panel shows), else the bare name.
+fn resolve_ffmpeg(dirs: &tendril_core::dirs::AppDirs) -> std::path::PathBuf {
+    tendril_core::deps::ffmpeg::resolve(&dirs.bin_dir())
+        .map(|(path, _)| path)
+        .unwrap_or_else(|| std::path::PathBuf::from(tendril_core::deps::ffmpeg_binary_name()))
 }

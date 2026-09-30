@@ -4,30 +4,32 @@ import { IconClose, IconUpdate } from "icons.slint";
 export struct DepItemData {
     name: string,
     version: string,
+    required-version: string, // pinned version ("" when floating)
     latest-version: string,
-    status: string,         // "installed", "system", "missing"
+    status: string,           // "installed", "system", "mismatch", "missing"
     update-available: bool,
-    location: string,       // install path on disk ("" when missing)
+    location: string,         // install path on disk ("" when missing)
+    error: string,            // last failure or held-update note ("" when none)
 }
 
 export component DepManagerModal inherits Rectangle {
     in-out property <bool> showing;
     in property <[DepItemData]> dep-items: [];
-    in-out property <bool> downloading: false;
-    in-out property <bool> all-installed: false;
-    in-out property <bool> checking: false;
-    in-out property <bool> any-updates: false;
-    in-out property <float> progress: 0.0;
-    in-out property <string> progress-status: "";
-    callback download-deps();
+    in property <bool> busy: false;
+    in property <float> progress: 0.0;
+    in property <string> activity: "";
+    in property <string> action: "";
+    in property <bool> checking: false;
+    callback install-deps();
     callback update-dep(string);
-    callback update-all-deps();
     callback open-dep-location(string);
     callback close();
 
-    // Install path of the currently hovered row, shown in a tooltip strip.
-    property <string> hovered-location;
-    changed showing => { root.hovered-location = ""; }
+    // Detail for the hovered row, shown in a tooltip strip: its error if it
+    // has one, otherwise its install path.
+    property <string> hovered-detail;
+    property <bool> hovered-is-error;
+    changed showing => { root.hovered-detail = ""; }
 
     width: 100%;
     height: 100%;
@@ -72,7 +74,8 @@ export component DepManagerModal inherits Rectangle {
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
             width: 480px;
-            height: modal-content.preferred-height + 2 * Theme.space-6;
+            // modal-content's own padding is already in its preferred height.
+            height: modal-content.preferred-height;
             background: Theme.bg-elevated;
             border-radius: Theme.radius-lg;
             border-width: 1px;
@@ -145,9 +148,10 @@ export component DepManagerModal inherits Rectangle {
                             }
                             changed has-hover => {
                                 if self.has-hover {
-                                    root.hovered-location = dep.location;
-                                } else if root.hovered-location == dep.location {
-                                    root.hovered-location = "";
+                                    root.hovered-detail = dep.error != "" ? dep.error : dep.location;
+                                    root.hovered-is-error = dep.error != "";
+                                } else {
+                                    root.hovered-detail = "";
                                 }
                             }
                         }
@@ -165,6 +169,7 @@ export component DepManagerModal inherits Rectangle {
                                 y: (parent.height - self.height) / 2;
                                 background: dep.status == "installed" ? Theme.stage-done
                                           : dep.status == "system" ? Theme.stage-download
+                                          : dep.status == "mismatch" ? Theme.stage-convert
                                           : Theme.stage-error;
                             }
 
@@ -180,20 +185,41 @@ export component DepManagerModal inherits Rectangle {
                             // Version or status label
                             Text {
                                 text: dep.status == "missing" ? "Not installed"
+                                    : dep.status == "mismatch"
+                                        ? (dep.version != "" ? dep.version : "?") + " → " + dep.required-version
                                     : dep.update-available && dep.latest-version != ""
                                         ? dep.version + " → " + dep.latest-version
                                     : dep.status == "system" ? dep.version != "" ? dep.version + " (system)" : "System"
                                     : dep.version != "" ? dep.version
                                     : "Installed";
                                 color: dep.status == "missing" ? Theme.stage-error
+                                     : dep.status == "mismatch" ? Theme.stage-convert
                                      : dep.update-available ? Theme.stage-download
                                      : Theme.text-tertiary;
                                 font-size: Theme.text-sm;
                                 vertical-alignment: center;
                             }
 
+                            // Error badge — hover the row for the message.
+                            if dep.error != "": Rectangle {
+                                width: 16px;
+                                height: 16px;
+                                y: (parent.height - self.height) / 2;
+                                border-radius: 8px;
+                                background: Theme.stage-error;
+
+                                Text {
+                                    text: "!";
+                                    color: Theme.bg-base;
+                                    font-size: Theme.text-xs;
+                                    font-weight: 700;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+
                             // Update button
-                            if dep.update-available: Rectangle {
+                            if dep.update-available && !root.busy: Rectangle {
                                 width: 24px;
                                 height: 24px;
                                 border-radius: Theme.radius-xs;
@@ -229,67 +255,17 @@ export component DepManagerModal inherits Rectangle {
                     background: Theme.border-default;
                 }
 
-                // Update All button (only when updates available)
-                if root.any-updates && !root.downloading: Rectangle {
-                    height: 40px;
-                    background: update-all-touch.has-hover ? Theme.stage-download.transparentize(20%) : Theme.stage-download;
-                    border-radius: Theme.radius-sm;
-                    animate background { duration: Theme.duration-fast; easing: ease-out; }
-
-                    Text {
-                        text: "Update All";
-                        color: Theme.bg-base;
-                        font-size: Theme.text-base;
-                        font-weight: 600;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
-
-                    update-all-touch := TouchArea {
-                        mouse-cursor: pointer;
-                        clicked => { root.update-all-deps(); }
-                    }
-                }
-
-                // Download / progress area
-                if !root.downloading: Rectangle {
-                    height: 40px;
-                    background: root.all-installed ? Theme.bg-surface
-                              : dl-touch.has-hover ? Theme.accent-hover
-                              : Theme.accent;
-                    border-radius: Theme.radius-sm;
-                    animate background { duration: Theme.duration-fast; easing: ease-out; }
-
-                    Text {
-                        text: root.all-installed ? "All dependencies installed" : "Download Dependencies";
-                        color: root.all-installed ? Theme.text-tertiary : Theme.bg-base;
-                        font-size: Theme.text-base;
-                        font-weight: 600;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
-
-                    dl-touch := TouchArea {
-                        mouse-cursor: root.all-installed ? default : pointer;
-                        clicked => {
-                            if !root.all-installed {
-                                root.download-deps();
-                            }
-                        }
-                    }
-                }
-
-                if root.downloading: VerticalLayout {
+                // Busy: progress bar + what's happening
+                if root.busy: VerticalLayout {
                     spacing: Theme.space-2;
 
-                    // Progress bar
                     Rectangle {
                         height: 6px;
                         background: Theme.bg-base;
                         border-radius: 3px;
                         clip: true;
 
-                        // Determinate fill (install flow reports fractions)
+                        // Determinate fill (steps that report fractions)
                         if root.progress > 0.0: Rectangle {
                             x: 0;
                             width: parent.width * root.progress;
@@ -300,7 +276,7 @@ export component DepManagerModal inherits Rectangle {
                             animate width { duration: Theme.duration-normal; easing: ease-out; }
                         }
 
-                        // Indeterminate sweep (update flows report no fractions)
+                        // Indeterminate sweep (waiting, updates, small downloads)
                         if root.progress <= 0.0: Rectangle {
                             property <float> t: Math.mod(animation-tick() / 1.2s, 1.0);
                             x: parent.width * (1.35 * self.t - 0.35);
@@ -312,18 +288,46 @@ export component DepManagerModal inherits Rectangle {
                     }
 
                     Text {
-                        text: root.progress-status;
+                        text: root.activity;
                         color: Theme.text-tertiary;
                         font-size: Theme.text-xs;
                         wrap: word-wrap;
                     }
                 }
+
+                // Idle: Install / Repair, or a quiet "all ready" line
+                if !root.busy: Rectangle {
+                    height: 40px;
+                    background: root.action == "" ? Theme.bg-surface
+                              : action-touch.has-hover ? Theme.accent-hover
+                              : Theme.accent;
+                    border-radius: Theme.radius-sm;
+                    animate background { duration: Theme.duration-fast; easing: ease-out; }
+
+                    Text {
+                        text: root.action != "" ? root.action : "All dependencies ready";
+                        color: root.action != "" ? Theme.bg-base : Theme.text-tertiary;
+                        font-size: Theme.text-base;
+                        font-weight: 600;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+
+                    action-touch := TouchArea {
+                        mouse-cursor: root.action != "" ? pointer : default;
+                        clicked => {
+                            if root.action != "" {
+                                root.install-deps();
+                            }
+                        }
+                    }
+                }
             }
 
-            // Location tooltip — floats over the card bottom while a row
-            // with a resolved install path is hovered; click reveals it in
-            // the file browser.
-            if root.hovered-location != "": Rectangle {
+            // Detail tooltip — floats over the card bottom while a row is
+            // hovered: its error if any, otherwise its install path (click
+            // reveals that in the file browser).
+            if root.hovered-detail != "": Rectangle {
                 x: Theme.space-4;
                 y: parent.height - self.height - Theme.space-4;
                 width: parent.width - 2 * Theme.space-4;
@@ -339,8 +343,8 @@ export component DepManagerModal inherits Rectangle {
                     x: Theme.space-2;
                     y: Theme.space-2;
                     width: parent.width - 2 * Theme.space-2;
-                    text: root.hovered-location;
-                    color: Theme.text-secondary;
+                    text: root.hovered-detail;
+                    color: root.hovered-is-error ? Theme.stage-error : Theme.text-secondary;
                     font-size: Theme.text-xs;
                     wrap: word-wrap;
                 }

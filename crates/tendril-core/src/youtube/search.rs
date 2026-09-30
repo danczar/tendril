@@ -1,8 +1,9 @@
 use std::collections::HashSet;
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use rustypipe::client::RustyPipe;
+pub use rustypipe::client::RustyPipe;
 use rustypipe::model::TrackItem;
 
 /// A single YouTube Music search result.
@@ -15,13 +16,43 @@ pub struct SearchResult {
     pub thumbnail_url: String,
 }
 
+impl SearchResult {
+    /// Title a queued job gets: `"{channel} - {title}"`, or just the title
+    /// when there's no channel. The output folder is named from this, so the
+    /// "already processed" check must use it too, not the bare title.
+    pub fn job_title(&self) -> String {
+        if self.channel.is_empty() {
+            self.title.clone()
+        } else {
+            format!("{} - {}", self.channel, self.title)
+        }
+    }
+}
+
+/// Build the YouTube client, keeping its cache file and error reports in
+/// `storage_dir`.
+///
+/// Without an explicit storage dir, rustypipe writes `rustypipe_cache.json`
+/// and `rustypipe_reports/` into the current working directory, which is `/`
+/// for a Finder-launched `.app` (not writable) and wherever the exe was
+/// started from on Windows. Build this once and reuse it so the cached
+/// client versions and visitor data carry across searches.
+pub fn client(storage_dir: &Path) -> Result<RustyPipe, crate::error::YoutubeError> {
+    RustyPipe::builder()
+        .storage_dir(storage_dir)
+        .build()
+        .map_err(|e| crate::error::YoutubeError::Search(format!("failed to create client: {e}")))
+}
+
 /// Search YouTube Music for songs and music videos matching `query`.
 ///
 /// Queries tracks and videos separately (each tab includes duration data
 /// that the combined endpoint omits) and interleaves the results,
 /// deduplicating by video ID.
-pub async fn search(query: &str) -> Result<Vec<SearchResult>, crate::error::YoutubeError> {
-    let rp = RustyPipe::new();
+pub async fn search(
+    rp: &RustyPipe,
+    query: &str,
+) -> Result<Vec<SearchResult>, crate::error::YoutubeError> {
     let q = rp.query();
 
     let (tracks, videos) =
@@ -93,8 +124,10 @@ fn map_track_item(t: TrackItem) -> SearchResult {
 }
 
 /// Get autocomplete suggestions for a partial query.
-pub async fn autocomplete(partial: &str) -> Result<Vec<String>, crate::error::YoutubeError> {
-    let rp = RustyPipe::new();
+pub async fn autocomplete(
+    rp: &RustyPipe,
+    partial: &str,
+) -> Result<Vec<String>, crate::error::YoutubeError> {
     rp.query()
         .search_suggestion(partial)
         .await

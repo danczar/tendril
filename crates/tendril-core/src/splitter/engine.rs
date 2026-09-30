@@ -48,7 +48,7 @@ pub async fn separate(
         .await
         .map_err(|e| SplitterError::Inference(format!("failed to create models dir: {e}")))?;
 
-    let mut cmd = tokio::process::Command::new(python_bin);
+    let mut cmd = crate::process::command(python_bin);
     cmd.arg("-m").arg("demucs.separate");
     cmd.arg(input);
     cmd.arg("-n").arg(model_name);
@@ -211,7 +211,7 @@ pub async fn separate(
 async fn kill_process_tree(child: &mut tokio::process::Child, pid: Option<u32>) {
     #[cfg(windows)]
     if let Some(pid) = pid {
-        let _ = tokio::process::Command::new("taskkill")
+        let _ = crate::process::command("taskkill")
             .args(["/T", "/F", "/PID"])
             .arg(pid.to_string())
             .output()

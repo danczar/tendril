@@ -43,15 +43,18 @@ export component MainWindow inherits Window {
     in-out property <bool> create-instrumental: true;
     in-out property <int> target-lufs: -14;
 
-    // ── Dependency manager state ──
+    // ── Dependency manager state (mirrors the Rust-side DepsSnapshot) ──
     in-out property <bool> deps-visible: false;
     in property <[DepItemData]> dep-items: [];
-    in-out property <bool> deps-downloading: false;
-    in-out property <float> deps-progress: 0.0;
-    in-out property <string> deps-status: "";
-    in-out property <bool> deps-all-installed: false;
-    in-out property <bool> deps-checking: false;
-    in-out property <bool> deps-any-updates: false;
+    in property <bool> deps-busy: false;
+    in property <float> deps-progress: 0.0;
+    in property <string> deps-activity: "";
+    // Main button label ("Install Dependencies" / "Repair Dependencies"),
+    // or "" when everything is installed.
+    in property <string> deps-action: "";
+    in property <bool> deps-checking: false;
+    // Something is missing or needs repair: dot on the toolbar icon.
+    in property <bool> deps-attention: false;
 
     // ── Drop state ──
     in-out property <bool> drop-hovering: false;
@@ -60,15 +63,18 @@ export component MainWindow inherits Window {
     callback search(string);
     callback search-changed(string);
     callback search-cleared();
-    callback enqueue-result(int);
-    callback open-result-folder(int);
+    // Rows are identified by video id; the index is only for the highlight
+    // animation. Looking results up by index could queue the wrong song if
+    // a click lands between a new search storing results and the list
+    // being replaced.
+    callback enqueue-result(int, string);
+    callback open-result-folder(string);
     callback remove-job(int);
     callback retry-job(int);
     callback open-queue-folder(int);
     callback settings-changed();
-    callback download-deps();
+    callback install-deps();
     callback update-dep(string);
-    callback update-all-deps();
     callback open-dep-location(string);
     callback check-deps();
     callback browse-output-dir();
@@ -120,6 +126,16 @@ export component MainWindow inherits Window {
                         y: (parent.height - self.height) / 2;
                         icon-color: deps-touch.has-hover ? Theme.text-secondary : Theme.text-tertiary;
                         animate icon-color { duration: Theme.duration-fast; easing: ease-out; }
+                    }
+
+                    // Attention dot: something needs installing or repair.
+                    if root.deps-attention: Rectangle {
+                        x: parent.width - self.width - 4px;
+                        y: 4px;
+                        width: 7px;
+                        height: 7px;
+                        border-radius: 3.5px;
+                        background: Theme.stage-error;
                     }
 
                     deps-touch := TouchArea {
@@ -186,10 +202,10 @@ export component MainWindow inherits Window {
                         enqueued: idx == root.enqueued-index;
                         collapsing: root.results-collapsing;
                         enqueue => {
-                            root.enqueue-result(idx);
+                            root.enqueue-result(idx, result.video-id);
                         }
                         open-folder => {
-                            root.open-result-folder(idx);
+                            root.open-result-folder(result.video-id);
                         }
                     }
                 }
@@ -299,15 +315,13 @@ export component MainWindow inherits Window {
     DepManagerModal {
         showing: root.deps-visible;
         dep-items: root.dep-items;
-        downloading: root.deps-downloading;
+        busy: root.deps-busy;
         progress: root.deps-progress;
-        progress-status: root.deps-status;
-        all-installed: root.deps-all-installed;
+        activity: root.deps-activity;
+        action: root.deps-action;
         checking: root.deps-checking;
-        any-updates: root.deps-any-updates;
-        download-deps => { root.download-deps(); }
+        install-deps => { root.install-deps(); }
         update-dep(name) => { root.update-dep(name); }
-        update-all-deps => { root.update-all-deps(); }
         open-dep-location(name) => { root.open-dep-location(name); }
         close => { root.deps-visible = false; }
     }

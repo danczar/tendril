@@ -1,15 +1,52 @@
 use std::path::{Path, PathBuf};
 
-use crate::deps::versions::InstalledVersions;
 use crate::dirs::AppDirs;
 
+/// A dependency Tendril manages (or, for ffmpeg, may borrow from the system).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Dep {
+    Python,
+    PyTorch,
+    Demucs,
+    YtDlp,
+    Ffmpeg,
+}
+
+impl Dep {
+    /// Display order in the dependency panel.
+    pub const ALL: [Dep; 5] = [
+        Dep::Python,
+        Dep::PyTorch,
+        Dep::Demucs,
+        Dep::YtDlp,
+        Dep::Ffmpeg,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Dep::Python => "Python",
+            Dep::PyTorch => "PyTorch",
+            Dep::Demucs => "demucs",
+            Dep::YtDlp => "yt-dlp",
+            Dep::Ffmpeg => "ffmpeg",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Dep> {
+        Dep::ALL.into_iter().find(|d| d.name() == name)
+    }
+}
+
 /// Installation state of a dependency.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DepState {
-    /// Installed and managed by Tendril.
+    /// Installed and managed by Tendril, at an acceptable version.
     Installed,
-    /// Found on system PATH (ffmpeg only).
+    /// A working system ffmpeg; never modified by Tendril.
     System,
+    /// Installed, but not the version this Tendril release requires
+    /// (Python, PyTorch, managed ffmpeg). Fixed by Install/Repair.
+    Mismatch,
     /// Not installed.
     Missing,
 }
@@ -17,156 +54,180 @@ pub enum DepState {
 /// Status of a single dependency for UI display.
 #[derive(Debug, Clone)]
 pub struct DependencyStatus {
-    pub name: String,
+    pub dep: Dep,
     pub state: DepState,
+    /// Version found on disk.
     pub version: Option<String>,
-    /// Whether the dep can be updated (not pinned, not system).
-    pub updatable: bool,
-    /// Whether a newer version is available (set async by update_check).
-    pub update_available: bool,
+    /// Version this Tendril release requires, for pinned deps.
+    pub required_version: Option<String>,
+    /// Newest upstream version, for floating deps (demucs, yt-dlp), once
+    /// an update check has run.
     pub latest_version: Option<String>,
-    /// Where the dependency lives on disk (binary path or package dir),
-    /// when installed. For ffmpeg this is the *resolved* binary — managed
-    /// or system — so the UI shows which one the pipeline actually runs.
+    pub update_available: bool,
+    /// Where the dependency lives on disk. For ffmpeg this is the resolved
+    /// binary — managed or system — so the UI shows what the pipeline runs.
     pub location: Option<PathBuf>,
+    /// Why the last install/update of this dependency failed, or why an
+    /// update was held back.
+    pub error: Option<String>,
 }
 
-/// Check the installation status of all dependencies.
+impl DependencyStatus {
+    fn new(dep: Dep, state: DepState) -> Self {
+        Self {
+            dep,
+            state,
+            version: None,
+            required_version: None,
+            latest_version: None,
+            update_available: false,
+            location: None,
+            error: None,
+        }
+    }
+
+    pub fn name(&self) -> &'static str {
+        self.dep.name()
+    }
+
+    /// Missing or at the wrong version — what Install/Repair would fix.
+    pub fn needs_install(&self) -> bool {
+        matches!(self.state, DepState::Missing | DepState::Mismatch)
+    }
+}
+
+/// Probe every dependency's real on-disk state.
 ///
-/// This is a fast, local-only check (no network). For update availability,
-/// call `update_check` functions separately.
-///
-/// ffmpeg state and version are derived **live** here: a PATH lookup plus
-/// a short `ffmpeg -version` subprocess (~10ms). Caching them in
-/// `versions.json` previously let stale state survive across the user
-/// installing or removing a system ffmpeg, producing bogus update arrows.
-pub fn check_all(dirs: &AppDirs) -> Vec<DependencyStatus> {
-    let versions = InstalledVersions::load(&dirs.data_dir);
-    let python_bin = dirs.python_bin();
-    let python_exists = python_bin.exists();
-    let site_packages = super::demucs_bundle::site_packages_dir(dirs);
-    let torch_dir = site_packages.join("torch");
-    let demucs_dir = site_packages.join("demucs");
-    let ytdlp_bin = dirs.bin_dir().join(super::ytdlp_binary_name());
-    let ytdlp_exists = ytdlp_bin.exists();
-
-    vec![
-        DependencyStatus {
-            name: "Python".into(),
-            state: if python_exists {
-                DepState::Installed
-            } else {
-                DepState::Missing
-            },
-            version: versions.python.clone(),
-            updatable: false, // pinned per Tendril release
-            update_available: false,
-            latest_version: None,
-            location: python_exists.then_some(python_bin),
-        },
-        DependencyStatus {
-            name: "PyTorch".into(),
-            state: if python_exists && versions.torch.is_some() {
-                DepState::Installed
-            } else {
-                DepState::Missing
-            },
-            version: versions.torch.clone(),
-            updatable: false, // pinned per Tendril release
-            update_available: false,
-            latest_version: None,
-            location: torch_dir.is_dir().then_some(torch_dir),
-        },
-        DependencyStatus {
-            name: "demucs".into(),
-            state: if versions.demucs.is_some() {
-                DepState::Installed
-            } else {
-                DepState::Missing
-            },
-            version: versions.demucs.clone(),
-            updatable: true,
-            update_available: false,
-            latest_version: None,
-            location: demucs_dir.is_dir().then_some(demucs_dir),
-        },
-        DependencyStatus {
-            name: "yt-dlp".into(),
-            state: if ytdlp_exists {
-                DepState::Installed
-            } else {
-                DepState::Missing
-            },
-            version: versions.ytdlp.clone(),
-            updatable: true,
-            update_available: false,
-            latest_version: None,
-            location: ytdlp_exists.then_some(ytdlp_bin),
-        },
-        ffmpeg_status(dirs),
-    ]
+/// This is the single source of truth — nothing is cached between calls
+/// except the yt-dlp and ffmpeg sidecar files written next to the binaries
+/// they describe. Versions come from the filesystem where possible (pip's
+/// `.dist-info` folders) and short `--version` subprocesses otherwise, so
+/// this blocks for tens of milliseconds: call it off the UI thread.
+pub fn probe_all(dirs: &AppDirs) -> Vec<DependencyStatus> {
+    Dep::ALL.into_iter().map(|dep| probe(dirs, dep)).collect()
 }
 
-/// Resolve ffmpeg state + version live, mirroring `ffmpeg::ensure()` priority:
-/// macOS/Linux prefer a *working* system ffmpeg; Windows prefers managed. A
-/// system ffmpeg that fails to execute (e.g. a Homebrew build with missing
-/// dylibs) is ignored here just as it is in `ensure`, so the UI never advertises
-/// an ffmpeg the pipeline can't actually use.
-fn ffmpeg_status(dirs: &AppDirs) -> DependencyStatus {
-    let managed = dirs.bin_dir().join(super::ffmpeg_binary_name());
-    let system = super::ffmpeg::find_working_system_ffmpeg();
+fn probe(dirs: &AppDirs, dep: Dep) -> DependencyStatus {
+    use super::demucs_bundle as bundle;
 
-    let (binary, state) = resolved(managed, system);
-
-    let (version, state, location) = match (binary, state) {
-        (Some(path), Some(s)) => (query_version(&path), s, Some(path)),
-        _ => (None, DepState::Missing, None),
-    };
-
-    DependencyStatus {
-        name: "ffmpeg".into(),
-        updatable: state == DepState::Installed,
-        update_available: false,
-        latest_version: None,
-        version,
-        state,
-        location,
+    match dep {
+        Dep::Python => {
+            let bin = dirs.python_bin();
+            let mut s = DependencyStatus::new(dep, DepState::Missing);
+            s.required_version = Some(bundle::PYTHON_VERSION.into());
+            if bin.exists() {
+                s.version = bundle::python_version(&bin);
+                s.state = if s.version.as_deref() == Some(bundle::PYTHON_VERSION) {
+                    DepState::Installed
+                } else {
+                    DepState::Mismatch
+                };
+                s.location = Some(bin);
+            }
+            s
+        }
+        Dep::PyTorch => {
+            let site = bundle::site_packages_dir(dirs);
+            let mut s = DependencyStatus::new(dep, DepState::Missing);
+            s.required_version = Some(bundle::TORCH_VERSION.into());
+            if !dirs.python_bin().exists() {
+                return s;
+            }
+            let torch = installed_package_version(&site, "torch");
+            let torchaudio = installed_package_version(&site, "torchaudio");
+            if let Some(v) = &torch {
+                s.state = if bundle::matches_pin(v, bundle::TORCH_VERSION)
+                    && torchaudio
+                        .as_deref()
+                        .is_some_and(|ta| bundle::matches_pin(ta, bundle::TORCHAUDIO_VERSION))
+                {
+                    DepState::Installed
+                } else {
+                    DepState::Mismatch
+                };
+                s.version = torch;
+                let dir = site.join("torch");
+                s.location = dir.is_dir().then_some(dir);
+            }
+            s
+        }
+        Dep::Demucs => {
+            let site = bundle::site_packages_dir(dirs);
+            let mut s = DependencyStatus::new(dep, DepState::Missing);
+            if dirs.python_bin().exists()
+                && let Some(v) = installed_package_version(&site, "demucs")
+            {
+                s.state = DepState::Installed;
+                s.version = Some(v);
+                let dir = site.join("demucs");
+                s.location = dir.is_dir().then_some(dir);
+            }
+            s
+        }
+        Dep::YtDlp => {
+            let bin = dirs.bin_dir().join(super::ytdlp_binary_name());
+            let mut s = DependencyStatus::new(dep, DepState::Missing);
+            if bin.exists() {
+                s.state = DepState::Installed;
+                s.version = super::ytdlp::installed_version(&bin);
+                s.location = Some(bin);
+            }
+            s
+        }
+        Dep::Ffmpeg => super::ffmpeg::status(&dirs.bin_dir()),
     }
 }
 
-#[cfg(target_os = "windows")]
-fn resolved(managed: PathBuf, system: Option<PathBuf>) -> (Option<PathBuf>, Option<DepState>) {
-    if managed.exists() {
-        return (Some(managed), Some(DepState::Installed));
-    }
-    if let Some(s) = system {
-        return (Some(s), Some(DepState::System));
-    }
-    (None, None)
+/// Version of an installed pip package, read from its `.dist-info` folder
+/// name (`torch-2.7.1.dist-info`, `torch-2.7.1+cu126.dist-info`). Avoids
+/// starting Python — `import torch` alone takes seconds.
+pub(crate) fn installed_package_version(site_packages: &Path, package: &str) -> Option<String> {
+    let normalize = |s: &str| s.to_ascii_lowercase().replace(['-', '.'], "_");
+    let want = normalize(package);
+    std::fs::read_dir(site_packages)
+        .ok()?
+        .filter_map(|e| e.ok())
+        .find_map(|entry| {
+            let name = entry.file_name();
+            let stem = name.to_str()?.strip_suffix(".dist-info")?;
+            // Wheel names can't contain '-', so the first one splits
+            // name from version.
+            let (pkg, version) = stem.split_once('-')?;
+            (normalize(pkg) == want).then(|| version.to_string())
+        })
 }
 
-#[cfg(not(target_os = "windows"))]
-fn resolved(managed: PathBuf, system: Option<PathBuf>) -> (Option<PathBuf>, Option<DepState>) {
-    if let Some(s) = system {
-        return (Some(s), Some(DepState::System));
-    }
-    if managed.exists() {
-        return (Some(managed), Some(DepState::Installed));
-    }
-    (None, None)
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-/// Run `<bin> -version` synchronously and pluck the version token.
-/// Output format: "ffmpeg version 7.1.1 Copyright …" → "7.1.1".
-fn query_version(bin: &Path) -> Option<String> {
-    let out = std::process::Command::new(bin)
-        .arg("-version")
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
+    #[test]
+    fn reads_versions_from_dist_info() {
+        let dir = std::env::temp_dir().join(format!("tendril-distinfo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for d in [
+            "torch-2.7.1+cu126.dist-info",
+            "torchaudio-2.7.1.dist-info",
+            "demucs-4.1.0.dist-info",
+            "huggingface_hub-0.30.0.dist-info",
+            "torch",
+        ] {
+            std::fs::create_dir_all(dir.join(d)).unwrap();
+        }
+
+        assert_eq!(
+            installed_package_version(&dir, "torch").as_deref(),
+            Some("2.7.1+cu126")
+        );
+        assert_eq!(
+            installed_package_version(&dir, "torchaudio").as_deref(),
+            Some("2.7.1")
+        );
+        assert_eq!(
+            installed_package_version(&dir, "huggingface-hub").as_deref(),
+            Some("0.30.0")
+        );
+        assert_eq!(installed_package_version(&dir, "soundfile"), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
-    let text = String::from_utf8_lossy(&out.stdout);
-    text.split_whitespace().nth(2).map(String::from)
 }

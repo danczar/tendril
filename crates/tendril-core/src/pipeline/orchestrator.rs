@@ -45,6 +45,9 @@ pub async fn run(
     let mut temps = TempArtifacts::default();
     let result = run_inner(ctx, &source, progress_tx, cancel_rx, &mut temps).await;
     cleanup_temp_files(&temps).await;
+    if result.is_err() {
+        remove_empty_output_dir(&temps).await;
+    }
     result
 }
 
@@ -56,9 +59,17 @@ pub async fn run(
 /// recorded here.
 #[derive(Default)]
 struct TempArtifacts {
-    download: Option<std::path::PathBuf>,
+    /// Download dir plus the `"{video_id}."` file-name prefix. yt-dlp writes
+    /// the source (`.webm`, `.m4a`, `.part`, …) and the extracted FLAC under
+    /// that prefix, so a failed or cancelled download is swept by prefix
+    /// rather than by the single final path.
+    download: Option<(std::path::PathBuf, String)>,
     normalized: Option<std::path::PathBuf>,
     stem_dir: Option<std::path::PathBuf>,
+    /// The song's output folder, recorded only when this run created it. On
+    /// failure it is removed if still empty, so an empty folder never makes a
+    /// song look already processed.
+    created_output_dir: Option<std::path::PathBuf>,
 }
 
 async fn run_inner(
@@ -92,23 +103,24 @@ async fn run_inner(
                 .unwrap_or_else(|| Path::new("."))
                 .to_path_buf();
 
-            let path = crate::youtube::download::download_audio(
-                &ctx.ytdlp_bin,
-                &ffmpeg_dir,
-                video_id,
-                &download_dir,
+            // Recorded before the call: a failed or cancelled yt-dlp leaves
+            // partial files behind too.
+            temps.download = Some((download_dir.clone(), format!("{video_id}.")));
+
+            let path = cancellable(
+                &cancel_rx,
+                crate::youtube::download::download_audio(
+                    &ctx.ytdlp_bin,
+                    &ffmpeg_dir,
+                    video_id,
+                    &download_dir,
+                ),
             )
-            .await
+            .await?
             .map_err(|e| PipelineError::StageFailed {
                 stage: "download".into(),
                 message: e.to_string(),
             })?;
-
-            // Recorded before the cancel check so a cancel landing right after
-            // the download still sweeps the file.
-            temps.download = Some(path.clone());
-
-            check_cancelled(&cancel_rx)?;
             send(PipelineStage::Downloading, 1.0, "Download complete");
             path
         }
@@ -121,6 +133,9 @@ async fn run_inner(
     let song_name =
         crate::pipeline::job::output_folder_name(source.display_name(), source.video_id());
     let final_dir = ctx.output_dir.join(&song_name);
+    if !final_dir.exists() {
+        temps.created_output_dir = Some(final_dir.clone());
+    }
     tokio::fs::create_dir_all(&final_dir)
         .await
         .map_err(|e| PipelineError::StageFailed {
@@ -157,19 +172,20 @@ async fn run_inner(
     // Recorded before the call, not after: a normalize that fails or is killed
     // partway still leaves a partial FLAC behind.
     temps.normalized = Some(normalized_path.clone());
-    crate::audio::normalize::normalize(
-        &ctx.ffmpeg_bin,
-        &audio_path,
-        &normalized_path,
-        ctx.target_lufs,
+    cancellable(
+        &cancel_rx,
+        crate::audio::normalize::normalize(
+            &ctx.ffmpeg_bin,
+            &audio_path,
+            &normalized_path,
+            ctx.target_lufs,
+        ),
     )
-    .await
+    .await?
     .map_err(|e| PipelineError::StageFailed {
         stage: "normalize".into(),
         message: e.to_string(),
     })?;
-
-    check_cancelled(&cancel_rx)?;
 
     // ── Preserve full mix (optional) ──
     // Written before the (long) splitting stage so the user has a usable
@@ -179,19 +195,20 @@ async fn run_inner(
         send(PipelineStage::Converting, 0.5, "Saving full mix...");
 
         let full_mix_path = final_dir.join(format!("full_mix.{ext}"));
-        crate::audio::convert::convert_to(
-            &ctx.ffmpeg_bin,
-            &normalized_path,
-            ctx.output_format,
-            &full_mix_path,
+        cancellable(
+            &cancel_rx,
+            crate::audio::convert::convert_to(
+                &ctx.ffmpeg_bin,
+                &normalized_path,
+                ctx.output_format,
+                &full_mix_path,
+            ),
         )
-        .await
+        .await?
         .map_err(|e| PipelineError::StageFailed {
             stage: "convert".into(),
             message: e.to_string(),
         })?;
-
-        check_cancelled(&cancel_rx)?;
     }
 
     // ── Stage 3: Split stems ──
@@ -250,17 +267,12 @@ async fn run_inner(
         crate::audio::convert::convert(&ctx.ffmpeg_bin, stem_path, ctx.output_format, &final_dir)
     });
 
-    try_join_all(convert_futs)
-        .await
+    cancellable(&cancel_rx, try_join_all(convert_futs))
+        .await?
         .map_err(|e| PipelineError::StageFailed {
             stage: "convert".into(),
             message: e.to_string(),
         })?;
-
-    // Cancellation is checked once after the batch completes; a cancel signal
-    // arriving mid-batch lets the in-flight ffmpegs run a few extra seconds
-    // before we honor it. Acceptable tradeoff for the simpler control flow.
-    check_cancelled(&cancel_rx)?;
 
     send(PipelineStage::Converting, 1.0, "Converted 4/4");
 
@@ -270,15 +282,18 @@ async fn run_inner(
 
         let instrumental_path = final_dir.join(format!("instrumental.{ext}"));
 
-        crate::audio::mix::create_instrumental(
-            &ctx.ffmpeg_bin,
-            &stems.drums,
-            &stems.bass,
-            &stems.other,
-            &instrumental_path,
-            ctx.output_format,
+        cancellable(
+            &cancel_rx,
+            crate::audio::mix::create_instrumental(
+                &ctx.ffmpeg_bin,
+                &stems.drums,
+                &stems.bass,
+                &stems.other,
+                &instrumental_path,
+                ctx.output_format,
+            ),
         )
-        .await
+        .await?
         .map_err(|e| PipelineError::StageFailed {
             stage: "mix".into(),
             message: e.to_string(),
@@ -299,6 +314,25 @@ fn check_cancelled(cancel_rx: &watch::Receiver<bool>) -> Result<(), PipelineErro
     Ok(())
 }
 
+/// Run a stage until it finishes or the job is cancelled, whichever is first.
+///
+/// On cancel the stage future is dropped, and because every subprocess is
+/// spawned with `kill_on_drop` (see `crate::process::command`), that kills
+/// its ffmpeg/yt-dlp child immediately instead of letting it run to the end.
+/// A dropped sender means the job was removed from the queue, which is
+/// treated as a cancel too.
+async fn cancellable<T>(
+    cancel_rx: &watch::Receiver<bool>,
+    stage: impl std::future::Future<Output = T>,
+) -> Result<T, PipelineError> {
+    check_cancelled(cancel_rx)?;
+    let mut rx = cancel_rx.clone();
+    tokio::select! {
+        out = stage => Ok(out),
+        _ = rx.wait_for(|cancelled| *cancelled) => Err(PipelineError::Cancelled),
+    }
+}
+
 /// Remove every cache-dir intermediate the run created.
 ///
 /// Runs on success, failure, and cancellation alike, so a job that dies at the
@@ -311,12 +345,26 @@ fn check_cancelled(cancel_rx: &watch::Receiver<bool>) -> Result<(), PipelineErro
 /// Nothing here should turn a cleanup miss into a job failure, so misses are
 /// logged at debug and real errors at warn.
 async fn cleanup_temp_files(temps: &TempArtifacts) {
-    for (label, path) in [
-        ("download", &temps.download),
-        ("normalized mix", &temps.normalized),
-    ] {
-        let Some(path) = path else { continue };
-        match tokio::fs::remove_file(path).await {
+    let mut files = Vec::new();
+    if let Some((dir, prefix)) = &temps.download
+        && let Ok(mut entries) = tokio::fs::read_dir(dir).await
+    {
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(prefix.as_str())
+            {
+                files.push(("download", entry.path()));
+            }
+        }
+    }
+    if let Some(path) = &temps.normalized {
+        files.push(("normalized mix", path.clone()));
+    }
+
+    for (label, path) in files {
+        match tokio::fs::remove_file(&path).await {
             Ok(()) => tracing::debug!("Cleaned up {label} {}", path.display()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 tracing::debug!("No {label} to clean up at {}", path.display());
@@ -330,6 +378,19 @@ async fn cleanup_temp_files(temps: &TempArtifacts) {
         && let Err(e) = tokio::fs::remove_dir_all(stem_dir).await
     {
         tracing::warn!("Failed to clean up stems {}: {e}", stem_dir.display());
+    }
+}
+
+/// Remove the song's output folder after a failed or cancelled run, but only
+/// if this run created it and nothing was written into it. A preserved full
+/// mix written before a later failure is kept, since it's still usable.
+async fn remove_empty_output_dir(temps: &TempArtifacts) {
+    let Some(dir) = &temps.created_output_dir else {
+        return;
+    };
+    // `remove_dir` refuses non-empty directories, which is exactly the guard.
+    if tokio::fs::remove_dir(dir).await.is_ok() {
+        tracing::debug!("Removed empty output folder {}", dir.display());
     }
 }
 
@@ -351,22 +412,29 @@ mod tests {
     #[tokio::test]
     async fn cleanup_removes_every_recorded_artifact() {
         let dir = fresh_test_dir("all");
-        let download = dir.join("video.flac");
+        let download = dir.join("vid123.flac");
+        let partial = dir.join("vid123.webm.part");
+        let other_job = dir.join("other.flac");
         let normalized = dir.join("video-normalized.flac");
         let stem_dir = dir.join("stems");
         std::fs::write(&download, b"x").unwrap();
+        std::fs::write(&partial, b"x").unwrap();
+        std::fs::write(&other_job, b"x").unwrap();
         std::fs::write(&normalized, b"x").unwrap();
         std::fs::create_dir_all(stem_dir.join("htdemucs/video")).unwrap();
         std::fs::write(stem_dir.join("htdemucs/video/bass.wav"), b"x").unwrap();
 
         cleanup_temp_files(&TempArtifacts {
-            download: Some(download.clone()),
+            download: Some((dir.clone(), "vid123.".into())),
             normalized: Some(normalized.clone()),
             stem_dir: Some(stem_dir.clone()),
+            created_output_dir: None,
         })
         .await;
 
         assert!(!download.exists(), "download should be swept");
+        assert!(!partial.exists(), "partial download should be swept");
+        assert!(other_job.exists(), "another job's download must survive");
         assert!(!normalized.exists(), "normalized mix should be swept");
         assert!(!stem_dir.exists(), "stem dir should be swept recursively");
         let _ = std::fs::remove_dir_all(&dir);
@@ -383,9 +451,8 @@ mod tests {
         std::fs::write(&normalized, b"x").unwrap();
 
         cleanup_temp_files(&TempArtifacts {
-            download: None,
             normalized: Some(normalized.clone()),
-            stem_dir: None,
+            ..Default::default()
         })
         .await;
 
@@ -403,12 +470,51 @@ mod tests {
     async fn cleanup_tolerates_missing_files() {
         let dir = fresh_test_dir("missing");
         cleanup_temp_files(&TempArtifacts {
-            download: Some(dir.join("never-written.flac")),
+            download: Some((dir.join("no-such-downloads"), "never-written.".into())),
             normalized: Some(dir.join("never-written-2.flac")),
             stem_dir: Some(dir.join("no-such-dir")),
+            created_output_dir: None,
         })
         .await;
         cleanup_temp_files(&TempArtifacts::default()).await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A failed run removes the output folder it created only while empty;
+    /// a preserved full mix written before the failure keeps it alive.
+    #[tokio::test]
+    async fn failed_run_removes_only_an_empty_created_output_dir() {
+        let dir = fresh_test_dir("outdir");
+        let empty = dir.join("empty song (id1)");
+        let kept = dir.join("kept song (id2)");
+        std::fs::create_dir_all(&empty).unwrap();
+        std::fs::create_dir_all(&kept).unwrap();
+        std::fs::write(kept.join("full_mix.flac"), b"x").unwrap();
+
+        for d in [&empty, &kept] {
+            remove_empty_output_dir(&TempArtifacts {
+                created_output_dir: Some(d.clone()),
+                ..Default::default()
+            })
+            .await;
+        }
+
+        assert!(!empty.exists(), "empty output folder should be removed");
+        assert!(kept.exists(), "folder with a full mix must be kept");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cancellable_stops_a_stage_when_cancelled() {
+        let (tx, rx) = watch::channel(false);
+        let stage = async {
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        };
+        let cancel = async {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            let _ = tx.send(true);
+        };
+        let (res, ()) = tokio::join!(cancellable(&rx, stage), cancel);
+        assert!(matches!(res, Err(PipelineError::Cancelled)));
     }
 }

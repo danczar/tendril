@@ -55,7 +55,7 @@ pub async fn normalize(
         }
     };
 
-    let output = tokio::process::Command::new(ffmpeg_bin)
+    let output = crate::process::command(ffmpeg_bin)
         .arg("-y")
         .arg("-i")
         .arg(input)
@@ -98,7 +98,7 @@ pub async fn normalize(
 /// Output is discarded via `-f null -`.
 async fn measure(ffmpeg_bin: &Path, input: &Path, target_lufs: f32) -> Option<LoudnormMeasurement> {
     let filter = loudnorm::measure_filter(target_lufs);
-    let out = tokio::process::Command::new(ffmpeg_bin)
+    let out = crate::process::command(ffmpeg_bin)
         .arg("-i")
         .arg(input)
         .arg("-vn")
@@ -117,7 +117,7 @@ async fn measure(ffmpeg_bin: &Path, input: &Path, target_lufs: f32) -> Option<Lo
 /// managed ffmpeg. Returns `None` on any failure so the caller can fall back.
 async fn probe_sample_rate(ffmpeg_bin: &Path, input: &Path) -> Option<u32> {
     let ffprobe = ffmpeg_bin.with_file_name(ffprobe_name());
-    let out = tokio::process::Command::new(&ffprobe)
+    let out = crate::process::command(&ffprobe)
         .args(PROBE_ARGS)
         .arg(input)
         .output()

@@ -45,7 +45,8 @@ impl JobSource {
 /// Compute the output folder name for a job.
 ///
 /// YouTube sources get `"{title} ({video_id})"`, local files use the file stem.
-/// The result is lowercased and sanitized for filesystem safety.
+/// Characters that are invalid in file names on some platform are replaced
+/// with `_`; case is preserved.
 pub fn output_folder_name(title: &str, video_id: Option<&str>) -> String {
     let base = match video_id {
         Some(id) => format!("{} ({})", title, id),

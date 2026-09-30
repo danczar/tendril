@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use crate::deps::github_release;
+use crate::deps::status::{Dep, DepState, DependencyStatus};
 use crate::error::DependencyError;
 
 #[cfg(target_os = "windows")]
@@ -22,52 +23,107 @@ const FFPROBE_BINARY_NAME: &str = "ffprobe";
 #[cfg(not(target_os = "windows"))]
 pub(crate) const FFMPEG_STATIC_TAG: &str = "b6.1.1";
 
-/// Ensure ffmpeg and ffprobe are available, returning the path to use.
+/// Sidecar recording which release tag the managed ffmpeg came from. The
+/// binaries' own `-version` output doesn't match the tag (eugeneware's
+/// `b6.1.1` release ships ffmpeg 6.0), so the tag is what we compare.
+const TAG_FILE: &str = "ffmpeg.tag";
+
+/// Resolve the ffmpeg the pipeline should run, with its state.
 ///
 /// Priority:
-/// - **macOS/Linux**: system PATH > managed > download. Prefer whatever the
-///   user already has installed; only fall back to a managed copy if no
-///   system ffmpeg is on PATH.
-/// - **Windows**: managed > system PATH > download. The Windows managed build
-///   is the BtbN shared build; preferring it over a system ffmpeg keeps the
-///   bundled, known-good binary in control. (It historically also satisfied
-///   torchcodec's runtime DLL needs; torchcodec is no longer used, but the
-///   shared build still provides a perfectly good ffmpeg/ffprobe binary.)
-///
-/// Managed downloads come from BtbN/FFmpeg-Builds (Windows shared build) or
-/// eugeneware/ffmpeg-static (macOS/Linux static).
-pub async fn ensure(client: &reqwest::Client, bin_dir: &Path) -> Result<PathBuf, DependencyError> {
-    let managed_path = bin_dir.join(BINARY_NAME);
-    let managed_ok = is_install_complete(bin_dir);
+/// - **macOS/Linux**: working system ffmpeg > managed. Prefer whatever the
+///   user already has installed; system installs are theirs to manage.
+/// - **Windows**: managed > working system ffmpeg, keeping the bundled,
+///   known-good build in control.
+pub fn resolve(bin_dir: &Path) -> Option<(PathBuf, DepState)> {
+    let managed = is_install_complete(bin_dir).then(|| bin_dir.join(BINARY_NAME));
     let system = find_working_system_ffmpeg();
 
     #[cfg(target_os = "windows")]
-    {
-        if managed_ok {
-            return Ok(managed_path);
-        }
-        if let Some(resolved) = system {
-            tracing::info!("Using system ffmpeg: {}", resolved.display());
-            return Ok(resolved);
-        }
-    }
+    let order = [
+        managed.map(|p| (p, DepState::Installed)),
+        system.map(|p| (p, DepState::System)),
+    ];
     #[cfg(not(target_os = "windows"))]
-    {
-        if let Some(resolved) = system {
-            tracing::info!("Using system ffmpeg: {}", resolved.display());
-            return Ok(resolved);
-        }
-        if managed_ok {
-            return Ok(managed_path.clone());
+    let order = [
+        system.map(|p| (p, DepState::System)),
+        managed.map(|p| (p, DepState::Installed)),
+    ];
+    order.into_iter().flatten().next()
+}
+
+/// Live ffmpeg status for the dependency panel.
+pub(crate) fn status(bin_dir: &Path) -> DependencyStatus {
+    let mut s = DependencyStatus {
+        dep: Dep::Ffmpeg,
+        state: DepState::Missing,
+        version: None,
+        required_version: None,
+        latest_version: None,
+        update_available: false,
+        location: None,
+        error: None,
+    };
+    let Some((path, state)) = resolve(bin_dir) else {
+        return s;
+    };
+    s.version = query_version(&path);
+    s.state = state;
+    s.location = Some(path);
+
+    // Only the managed macOS/Linux build is pinned; Windows installs BtbN's
+    // rolling build once and never flags it.
+    #[cfg(not(target_os = "windows"))]
+    if state == DepState::Installed {
+        let wanted = FFMPEG_STATIC_TAG.trim_start_matches('b');
+        s.required_version = Some(wanted.to_string());
+        // Installs from before the tag file existed all came from this same
+        // pinned tag, so a missing file counts as current.
+        let tag = std::fs::read_to_string(bin_dir.join(TAG_FILE)).ok();
+        if tag.is_some_and(|t| t.trim() != FFMPEG_STATIC_TAG) {
+            s.state = DepState::Mismatch;
         }
     }
+    s
+}
 
-    tokio::fs::create_dir_all(bin_dir)
+/// Install (or replace) the managed ffmpeg + ffprobe.
+///
+/// Downloads into a staging folder, verifies the binary runs, then moves
+/// each file over the old one, so a failed download never breaks an
+/// existing install. Never touches a system ffmpeg.
+pub(crate) async fn install_managed(
+    client: &reqwest::Client,
+    bin_dir: &Path,
+) -> Result<(), DependencyError> {
+    let staging = bin_dir.join(".ffmpeg-staging");
+    if staging.exists() {
+        let _ = tokio::fs::remove_dir_all(&staging).await;
+    }
+    tokio::fs::create_dir_all(&staging)
         .await
         .map_err(DependencyError::Extract)?;
-    tracing::info!("Downloading ffmpeg...");
-    download(client, bin_dir).await?;
-    Ok(managed_path)
+
+    let result = async {
+        tracing::info!("Downloading ffmpeg...");
+        let tag = download_into(client, &staging).await?;
+        let staged = staging.join(BINARY_NAME);
+        if !runs_ok(&staged) {
+            return Err(DependencyError::Install(
+                "downloaded ffmpeg failed its -version check".into(),
+            ));
+        }
+        tokio::fs::write(staging.join(TAG_FILE), &tag)
+            .await
+            .map_err(DependencyError::Extract)?;
+        super::swap_in_directory(&staging, bin_dir)
+            .await
+            .map_err(DependencyError::Extract)
+    }
+    .await;
+
+    let _ = tokio::fs::remove_dir_all(&staging).await;
+    result
 }
 
 /// Check if the managed ffmpeg installation is complete.
@@ -79,7 +135,7 @@ fn is_install_complete(bin_dir: &Path) -> bool {
         return false;
     }
 
-    // On Windows, also require shared libraries (DLLs) for torchcodec
+    // The Windows shared build needs its DLLs next to the executables.
     #[cfg(target_os = "windows")]
     if !has_shared_libs(bin_dir) {
         return false;
@@ -88,26 +144,35 @@ fn is_install_complete(bin_dir: &Path) -> bool {
     true
 }
 
-/// Download ffmpeg and ffprobe using the platform-appropriate strategy.
-async fn download(client: &reqwest::Client, bin_dir: &Path) -> Result<(), DependencyError> {
-    download_into(client, bin_dir).await
-}
-
-/// Public alias used by the atomic update flow to download into a
-/// staging directory. Same behavior as the internal `download`.
-pub async fn download_into(
+/// Download ffmpeg and ffprobe into `target_dir` using the platform's
+/// source, returning the release tag they came from.
+async fn download_into(
     client: &reqwest::Client,
     target_dir: &Path,
-) -> Result<(), DependencyError> {
+) -> Result<String, DependencyError> {
     #[cfg(target_os = "windows")]
     {
-        return download_shared_build(client, target_dir).await;
+        download_shared_build(client, target_dir).await
     }
 
     #[cfg(not(target_os = "windows"))]
     {
         download_static_builds(client, target_dir).await
     }
+}
+
+/// `ffmpeg -version` → "7.1.1" (third token of "ffmpeg version 7.1.1 …").
+fn query_version(bin: &Path) -> Option<String> {
+    let out = crate::process::std_command(bin)
+        .arg("-version")
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.split_whitespace().nth(2).map(String::from)
 }
 
 // ── Windows: BtbN/FFmpeg-Builds shared build ──────────────────────────
@@ -128,13 +193,13 @@ fn has_shared_libs(bin_dir: &Path) -> bool {
 
 /// Download the shared FFmpeg build from BtbN/FFmpeg-Builds.
 ///
-/// This provides ffmpeg.exe, ffprobe.exe, and all FFmpeg DLLs needed by
-/// torchcodec for audio loading/saving in the demucs pipeline.
+/// This provides ffmpeg.exe, ffprobe.exe, and the FFmpeg DLLs they link
+/// against.
 #[cfg(target_os = "windows")]
 async fn download_shared_build(
     client: &reqwest::Client,
     bin_dir: &Path,
-) -> Result<(), DependencyError> {
+) -> Result<String, DependencyError> {
     let release = github_release::latest_release(client, "BtbN", "FFmpeg-Builds").await?;
 
     let asset = release
@@ -163,8 +228,8 @@ async fn download_shared_build(
         .await
         .map_err(|e| DependencyError::Extract(std::io::Error::other(e)))??;
 
-    tracing::info!("FFmpeg shared build installed to {}", bin_dir.display());
-    Ok(())
+    tracing::info!("FFmpeg shared build downloaded to {}", bin_dir.display());
+    Ok(release.tag_name)
 }
 
 /// Extract files from the bin/ subdirectory of a BtbN FFmpeg zip archive.
@@ -206,8 +271,6 @@ fn extract_zip_bin(zip_bytes: &[u8], bin_dir: &Path) -> Result<(), DependencyErr
 /// Platform-specific asset names from eugeneware/ffmpeg-static releases.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 const ASSET_NAME: &str = "ffmpeg-darwin-arm64";
-#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
-const ASSET_NAME: &str = "ffmpeg-darwin-x64";
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const ASSET_NAME: &str = "ffmpeg-linux-x64";
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -215,8 +278,6 @@ const ASSET_NAME: &str = "ffmpeg-linux-arm64";
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 const FFPROBE_ASSET_NAME: &str = "ffprobe-darwin-arm64";
-#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
-const FFPROBE_ASSET_NAME: &str = "ffprobe-darwin-x64";
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const FFPROBE_ASSET_NAME: &str = "ffprobe-linux-x64";
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -227,7 +288,7 @@ const FFPROBE_ASSET_NAME: &str = "ffprobe-linux-arm64";
 async fn download_static_builds(
     client: &reqwest::Client,
     bin_dir: &Path,
-) -> Result<(), DependencyError> {
+) -> Result<String, DependencyError> {
     let release =
         github_release::tagged_release(client, "eugeneware", "ffmpeg-static", FFMPEG_STATIC_TAG)
             .await?;
@@ -245,7 +306,7 @@ async fn download_static_builds(
     )
     .await?;
 
-    Ok(())
+    Ok(release.tag_name)
 }
 
 /// Download a single asset from a GitHub release.
@@ -294,13 +355,6 @@ async fn download_asset(
 
 // ── Shared utilities ──────────────────────────────────────────────────
 
-/// Resolve a binary name to its absolute path: PATH first, then well-known
-/// install prefixes so we still find ffmpeg when launched from Finder/Dock.
-///
-/// macOS .app bundles inherit launchd's minimal PATH, not the user's shell
-/// PATH — so a Homebrew ffmpeg at `/opt/homebrew/bin/ffmpeg` is invisible
-/// to a `find_on_path` that only consults `$PATH`. The fallback list covers
-/// the common package-manager prefixes; first hit wins.
 /// Verify a binary actually launches: `<bin> -version` must exit 0.
 ///
 /// A binary can be present and on PATH yet still be unusable — the classic
@@ -309,7 +363,7 @@ async fn download_asset(
 /// instant it's executed. yt-dlp detects ffmpeg the same way, so if this
 /// check fails, yt-dlp will also report "ffmpeg not found".
 fn runs_ok(bin: &Path) -> bool {
-    std::process::Command::new(bin)
+    crate::process::std_command(bin)
         .arg("-version")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -349,6 +403,13 @@ pub fn find_working_system_ffmpeg() -> Option<PathBuf> {
     Some(ffmpeg)
 }
 
+/// Resolve a binary name to its absolute path: PATH first, then well-known
+/// install prefixes so we still find ffmpeg when launched from Finder/Dock.
+///
+/// macOS .app bundles inherit launchd's minimal PATH, not the user's shell
+/// PATH — so a Homebrew ffmpeg at `/opt/homebrew/bin/ffmpeg` is invisible
+/// to a `find_on_path` that only consults `$PATH`. The fallback list covers
+/// the common package-manager prefixes; first hit wins.
 pub fn find_on_path(name: &str) -> Option<PathBuf> {
     if let Some(path_var) = std::env::var_os("PATH")
         && let Some(found) = std::env::split_paths(&path_var).find_map(|dir| {

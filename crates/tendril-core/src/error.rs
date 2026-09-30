@@ -59,6 +59,11 @@ pub enum DependencyError {
 
     #[error("binary not found after install: {path}")]
     BinaryNotFound { path: PathBuf },
+
+    /// An install step (pip, a verification check) failed; the message is
+    /// already phrased for the user.
+    #[error("{0}")]
+    Install(String),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -110,6 +115,9 @@ pub enum PipelineError {
 
     #[error("job cancelled")]
     Cancelled,
+
+    #[error("dependencies aren't installed — click \u{2B07} to set them up")]
+    DependenciesMissing,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

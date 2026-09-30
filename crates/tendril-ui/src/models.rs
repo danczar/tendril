@@ -17,7 +17,7 @@ pub fn search_results_model(
     let items: Vec<SearchResultData> = results
         .iter()
         .map(|r| {
-            let folder = output_folder_name(&r.title, Some(&r.video_id));
+            let folder = output_folder_name(&r.job_title(), Some(&r.video_id));
             let exists = output_dir.join(&folder).exists();
             SearchResultData {
                 video_id: SharedString::from(&r.video_id),

@@ -31,7 +31,7 @@ pub async fn download_audio(
 
     tracing::debug!("[yt-dlp] downloading {url}");
 
-    let mut child = tokio::process::Command::new(ytdlp_bin)
+    let mut child = crate::process::command(ytdlp_bin)
         .args([
             "-f",
             "bestaudio",

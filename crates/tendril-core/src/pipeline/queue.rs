@@ -32,11 +32,6 @@ impl JobQueue {
         }
     }
 
-    /// Take the next job from the front of the queue.
-    pub fn pop_front(&mut self) -> Option<Job> {
-        self.jobs.pop_front()
-    }
-
     /// Iterate over all jobs in queue order.
     pub fn iter(&self) -> impl Iterator<Item = &Job> {
         self.jobs.iter()
