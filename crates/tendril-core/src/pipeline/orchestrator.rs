@@ -247,6 +247,29 @@ async fn run_inner(
 
     check_cancelled(&cancel_rx)?;
 
+    // ── Stage 3b: Mixture consistency ──
+    // Make the stems sum back to the mix Demucs separated, so the
+    // instrumental (drums + bass + other) is exactly the mix minus vocals.
+    // Best-effort: if it fails, the raw Demucs stems are still good output.
+    send(
+        PipelineStage::Splitting,
+        0.97,
+        "Matching stems to the mix...",
+    );
+    match cancellable(
+        &cancel_rx,
+        crate::splitter::consistency::project(&ctx.python_bin, &bin_dir, &normalized_path, &stems),
+    )
+    .await?
+    {
+        Ok(report) => tracing::info!(
+            "mixture consistency: stems→mix SDR {:.1} dB → {:.1} dB",
+            report.sdr_before_db,
+            report.sdr_after_db
+        ),
+        Err(e) => tracing::warn!("mixture consistency skipped: {e}"),
+    }
+
     // ── Stage 4: Convert stems to output format ──
     send(
         PipelineStage::Converting,

@@ -54,6 +54,13 @@ pub async fn separate(
     cmd.arg("-n").arg(model_name);
     cmd.arg("-o").arg(output_dir);
     cmd.arg("-j").arg(num_jobs().to_string());
+    // Full-precision stems with no per-stem gain change. Demucs's default
+    // 16-bit output uses `--clip-mode rescale`, which turns a stem down on its
+    // own whenever it would clip; that breaks the stems' balance and their sum
+    // back to the mix. The consistency pass and the final conversion handle
+    // the float WAVs.
+    cmd.arg("--float32");
+    cmd.args(["--clip-mode", "none"]);
 
     // Point torch hub cache into our managed data directory so models
     // don't scatter into the user's home folder.
