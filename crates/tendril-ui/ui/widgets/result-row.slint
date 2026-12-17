@@ -1,5 +1,5 @@
 import { Theme } from "theme.slint";
-import { IconPlus, IconFolder } from "icons.slint";
+import { IconPlus, IconFolder, IconRetry } from "icons.slint";
 
 export struct SearchResultData {
     video-id: string,
@@ -17,7 +17,9 @@ export component ResultRow inherits Rectangle {
     callback enqueue();
     callback open-folder();
 
-    property <bool> hovered: touch.has-hover || add-touch.has-hover;
+    // redo-touch only exists on processed rows, so track its hover here.
+    property <bool> redo-hovered: false;
+    property <bool> hovered: touch.has-hover || add-touch.has-hover || redo-hovered;
 
     height: collapsing ? 0px : 130px;
     opacity: collapsing ? 0 : 1;
@@ -76,7 +78,8 @@ export component ResultRow inherits Rectangle {
             VerticalLayout {
                 alignment: end;
                 padding-left: Theme.space-3;
-                padding-right: 52px;
+                // Processed rows grow a second (redo) button on hover.
+                padding-right: root.data.exists ? 104px : 52px;
                 padding-bottom: Theme.space-2;
                 spacing: 2px;
 
@@ -153,6 +156,39 @@ export component ResultRow inherits Rectangle {
                         root.enqueue();
                     }
                 }
+            }
+        }
+
+        // Redo button — processed rows only, on hover: queues the song again.
+        // The new run writes into the same folder, replacing same-named files.
+        // Always present on processed rows (faded out until hover) so moving
+        // the pointer from the card onto it never removes it mid-move.
+        if root.data.exists: Rectangle {
+            x: parent.width - 44px - Theme.space-2 - 4px - self.width;
+            y: parent.height - 72px + (72px - self.height) / 2;
+            width: 44px;
+            height: 32px;
+            border-radius: Theme.radius-sm;
+            background: redo-touch.has-hover ? Theme.accent-hover : Theme.bg-surface;
+            opacity: root.hovered ? 1 : 0;
+            accessible-role: button;
+            accessible-label: "Process again";
+
+            animate background { duration: 200ms; easing: ease-out; }
+            animate opacity { duration: 200ms; easing: ease-out; }
+
+            IconRetry {
+                width: 16px;
+                height: 16px;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                icon-color: redo-touch.has-hover ? Theme.bg-base : Theme.text-primary;
+            }
+
+            redo-touch := TouchArea {
+                mouse-cursor: pointer;
+                changed has-hover => { root.redo-hovered = self.has-hover; }
+                clicked => { root.enqueue(); }
             }
         }
 
