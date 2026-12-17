@@ -351,9 +351,18 @@ export component SettingsModal inherits Rectangle {
                     }
 
                     SegmentedSelect {
-                        model: ["Demucs (Fast)", "Demucs - Finetuned (Slower)"];
+                        model: ["Demucs", "Demucs FT", "Hybrid HQ"];
                         current-index <=> root.model-index;
                         selected(idx) => { root.settings-changed(); }
+                    }
+
+                    Text {
+                        text: root.model-index == 0 ? "Fastest. Good for quick, rough stems."
+                            : root.model-index == 1 ? "Slower, cleaner stems. The default."
+                            : "Cleanest vocals (BS-RoFormer), about 4x slower than Demucs FT. Downloads a 610 MB model the first time.";
+                        color: Theme.text-tertiary;
+                        font-size: Theme.text-xs;
+                        wrap: word-wrap;
                     }
                 }
 

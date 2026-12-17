@@ -152,7 +152,7 @@ pub fn start_pipeline_runner(state: SharedState, rt: Handle, weak: slint::Weak<M
                         output_dir: s.config.output_dir.clone(),
                         output_format: s.config.output_format,
                         gpu_backend: s.config.gpu_backend,
-                        model_name: s.config.model_variant.model_name().to_string(),
+                        model_variant: s.config.model_variant,
                         preserve_full_mix: s.config.preserve_full_mix,
                         create_instrumental: s.config.create_instrumental,
                         target_lufs: s.config.target_lufs,
@@ -743,6 +743,7 @@ fn connect_settings(window: &MainWindow, state: SharedState) {
         };
         s.config.model_variant = match w.get_model_index() {
             0 => tendril_core::config::ModelVariant::Htdemucs,
+            2 => tendril_core::config::ModelVariant::HybridRoformer,
             _ => tendril_core::config::ModelVariant::HtdemucsFineTuned,
         };
         s.config.preserve_full_mix = w.get_preserve_full_mix();

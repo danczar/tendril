@@ -215,7 +215,7 @@ pub async fn separate(
 /// would survive. We shell out to `taskkill /T /F /PID <pid>` first to walk
 /// the tree, then fall back to `child.kill().await` to make sure the immediate
 /// child is reaped on every platform.
-async fn kill_process_tree(child: &mut tokio::process::Child, pid: Option<u32>) {
+pub(crate) async fn kill_process_tree(child: &mut tokio::process::Child, pid: Option<u32>) {
     #[cfg(windows)]
     if let Some(pid) = pid {
         let _ = crate::process::command("taskkill")

@@ -4,7 +4,7 @@ use std::sync::Arc;
 use futures::future::try_join_all;
 use tokio::sync::watch;
 
-use crate::config::{GpuBackend, OutputFormat};
+use crate::config::{GpuBackend, ModelVariant, OutputFormat};
 use crate::error::{PipelineError, SplitterError};
 use crate::pipeline::job::JobSource;
 use crate::progress::{PipelineStage, ProgressEvent};
@@ -19,7 +19,7 @@ pub struct PipelineContext {
     pub output_dir: std::path::PathBuf,
     pub output_format: OutputFormat,
     pub gpu_backend: GpuBackend,
-    pub model_name: String,
+    pub model_variant: ModelVariant,
     pub preserve_full_mix: bool,
     pub create_instrumental: bool,
     pub target_lufs: f32,
@@ -66,6 +66,9 @@ struct TempArtifacts {
     download: Option<(std::path::PathBuf, String)>,
     normalized: Option<std::path::PathBuf>,
     stem_dir: Option<std::path::PathBuf>,
+    /// A half-downloaded BS-RoFormer checkpoint (`.ckpt.tmp`). Only ever
+    /// removed: a finished download has already been renamed into place.
+    partial_model: Option<std::path::PathBuf>,
     /// The song's output folder, recorded only when this run created it. On
     /// failure it is removed if still empty, so an empty folder never makes a
     /// song look already processed.
@@ -225,50 +228,92 @@ async fn run_inner(
         .unwrap_or_else(|| Path::new("."))
         .to_path_buf();
 
-    let stems = crate::splitter::engine::separate(
-        &normalized_path,
-        &stem_dir,
-        &ctx.model_name,
-        ctx.gpu_backend,
-        &ctx.python_bin,
-        &ctx.models_dir,
-        &bin_dir,
-        Some(progress_tx.clone()),
-        Some(cancel_rx.clone()),
-    )
-    .await
-    .map_err(|e| match e {
+    let map_split_err = |e| match e {
         SplitterError::Cancelled => PipelineError::Cancelled,
         other => PipelineError::StageFailed {
             stage: "split".into(),
             message: other.to_string(),
         },
-    })?;
+    };
+
+    let stems = if ctx.model_variant == ModelVariant::HybridRoformer {
+        // First use downloads the 610 MB vocal model into models_dir.
+        temps.partial_model = Some(crate::splitter::hybrid::partial_checkpoint_path(
+            &ctx.models_dir,
+        ));
+        let checkpoint = cancellable(
+            &cancel_rx,
+            crate::splitter::hybrid::ensure_checkpoint(&ctx.models_dir, |fraction, message| {
+                send(PipelineStage::Splitting, fraction, &message)
+            }),
+        )
+        .await?
+        .map_err(map_split_err)?;
+
+        // No separate consistency pass: hybrid.py already projects drums,
+        // bass and other onto mix - vocals, so all four sum to the mix.
+        crate::splitter::hybrid::separate(
+            &normalized_path,
+            &stem_dir,
+            &checkpoint,
+            ctx.gpu_backend,
+            &ctx.python_bin,
+            &ctx.models_dir,
+            &bin_dir,
+            Some(progress_tx.clone()),
+            Some(cancel_rx.clone()),
+        )
+        .await
+        .map_err(map_split_err)?
+    } else {
+        let stems = crate::splitter::engine::separate(
+            &normalized_path,
+            &stem_dir,
+            ctx.model_variant.model_name(),
+            ctx.gpu_backend,
+            &ctx.python_bin,
+            &ctx.models_dir,
+            &bin_dir,
+            Some(progress_tx.clone()),
+            Some(cancel_rx.clone()),
+        )
+        .await
+        .map_err(map_split_err)?;
+
+        check_cancelled(&cancel_rx)?;
+
+        // ── Stage 3b: Mixture consistency ──
+        // Make the stems sum back to the mix Demucs separated, so the
+        // instrumental (drums + bass + other) is exactly the mix minus
+        // vocals. Best-effort: if it fails, the raw Demucs stems are still
+        // good output.
+        send(
+            PipelineStage::Splitting,
+            0.97,
+            "Matching stems to the mix...",
+        );
+        match cancellable(
+            &cancel_rx,
+            crate::splitter::consistency::project(
+                &ctx.python_bin,
+                &bin_dir,
+                &normalized_path,
+                &stems,
+            ),
+        )
+        .await?
+        {
+            Ok(report) => tracing::info!(
+                "mixture consistency: stems→mix SDR {:.1} dB → {:.1} dB",
+                report.sdr_before_db,
+                report.sdr_after_db
+            ),
+            Err(e) => tracing::warn!("mixture consistency skipped: {e}"),
+        }
+        stems
+    };
 
     check_cancelled(&cancel_rx)?;
-
-    // ── Stage 3b: Mixture consistency ──
-    // Make the stems sum back to the mix Demucs separated, so the
-    // instrumental (drums + bass + other) is exactly the mix minus vocals.
-    // Best-effort: if it fails, the raw Demucs stems are still good output.
-    send(
-        PipelineStage::Splitting,
-        0.97,
-        "Matching stems to the mix...",
-    );
-    match cancellable(
-        &cancel_rx,
-        crate::splitter::consistency::project(&ctx.python_bin, &bin_dir, &normalized_path, &stems),
-    )
-    .await?
-    {
-        Ok(report) => tracing::info!(
-            "mixture consistency: stems→mix SDR {:.1} dB → {:.1} dB",
-            report.sdr_before_db,
-            report.sdr_after_db
-        ),
-        Err(e) => tracing::warn!("mixture consistency skipped: {e}"),
-    }
 
     // ── Stage 4: Convert stems to output format ──
     send(
@@ -385,6 +430,9 @@ async fn cleanup_temp_files(temps: &TempArtifacts) {
     if let Some(path) = &temps.normalized {
         files.push(("normalized mix", path.clone()));
     }
+    if let Some(path) = &temps.partial_model {
+        files.push(("partial model download", path.clone()));
+    }
 
     for (label, path) in files {
         match tokio::fs::remove_file(&path).await {
@@ -446,16 +494,29 @@ mod tests {
         std::fs::write(&normalized, b"x").unwrap();
         std::fs::create_dir_all(stem_dir.join("htdemucs/video")).unwrap();
         std::fs::write(stem_dir.join("htdemucs/video/bass.wav"), b"x").unwrap();
+        let partial_model = dir.join("model.ckpt.tmp");
+        let finished_model = dir.join("model.ckpt");
+        std::fs::write(&partial_model, b"x").unwrap();
+        std::fs::write(&finished_model, b"x").unwrap();
 
         cleanup_temp_files(&TempArtifacts {
             download: Some((dir.clone(), "vid123.".into())),
             normalized: Some(normalized.clone()),
             stem_dir: Some(stem_dir.clone()),
+            partial_model: Some(partial_model.clone()),
             created_output_dir: None,
         })
         .await;
 
         assert!(!download.exists(), "download should be swept");
+        assert!(
+            !partial_model.exists(),
+            "half-downloaded model should be swept"
+        );
+        assert!(
+            finished_model.exists(),
+            "a finished model must never be swept"
+        );
         assert!(!partial.exists(), "partial download should be swept");
         assert!(other_job.exists(), "another job's download must survive");
         assert!(!normalized.exists(), "normalized mix should be swept");
@@ -496,6 +557,7 @@ mod tests {
             download: Some((dir.join("no-such-downloads"), "never-written.".into())),
             normalized: Some(dir.join("never-written-2.flac")),
             stem_dir: Some(dir.join("no-such-dir")),
+            partial_model: Some(dir.join("never-written.ckpt.tmp")),
             created_output_dir: None,
         })
         .await;

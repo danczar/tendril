@@ -51,6 +51,9 @@ pub enum GpuBackend {
 pub enum ModelVariant {
     HtdemucsFineTuned,
     Htdemucs,
+    /// BS-RoFormer vocals + htdemucs_ft's other three specialists. Stored as
+    /// `hybrid-roformer`; the two Demucs names are unchanged.
+    HybridRoformer,
 }
 
 impl OutputFormat {
@@ -66,10 +69,11 @@ impl OutputFormat {
 }
 
 impl ModelVariant {
-    /// Map to demucs model name for the Python CLI.
+    /// Map to demucs model name for the Python CLI. The hybrid model runs
+    /// its own script, but uses htdemucs_ft for its non-vocal stems.
     pub const fn model_name(&self) -> &'static str {
         match self {
-            ModelVariant::HtdemucsFineTuned => "htdemucs_ft",
+            ModelVariant::HtdemucsFineTuned | ModelVariant::HybridRoformer => "htdemucs_ft",
             ModelVariant::Htdemucs => "htdemucs",
         }
     }
@@ -208,5 +212,24 @@ mod tests {
         assert!(dir.join(Config::BAD_FILENAME).exists());
         assert!(!path.exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn model_variant_names_in_settings_file() {
+        // The two existing names must keep loading from old settings.toml
+        // files; the new one is stored as "hybrid-roformer".
+        for (name, variant) in [
+            ("htdemucs-fine-tuned", ModelVariant::HtdemucsFineTuned),
+            ("htdemucs", ModelVariant::Htdemucs),
+            ("hybrid-roformer", ModelVariant::HybridRoformer),
+        ] {
+            let cfg: Config = toml::from_str(&format!("model_variant = \"{name}\"")).unwrap();
+            assert_eq!(cfg.model_variant, variant);
+            let saved = toml::to_string(&cfg).unwrap();
+            assert!(
+                saved.contains(&format!("model_variant = \"{name}\"")),
+                "{saved}"
+            );
+        }
     }
 }

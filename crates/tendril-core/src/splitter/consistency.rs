@@ -7,8 +7,10 @@ use super::engine::StemOutput;
 use crate::error::SplitterError;
 
 /// The projection script, run with the bundled Python via `python -c`.
-/// See the header comment in `consistency.py` for the math.
-const SCRIPT: &str = include_str!("consistency.py");
+/// See the header comment in `consistency.py` for the math. The file only
+/// defines functions (the hybrid splitter reuses them), so the entry-point
+/// call is appended here.
+const SCRIPT: &str = concat!(include_str!("consistency.py"), "\nmain()\n");
 
 /// How closely the stems summed to the mix before and after projection, as
 /// signal-to-distortion ratios in dB. Infinite when the sum is bit-exact.

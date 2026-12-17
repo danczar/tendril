@@ -58,6 +58,7 @@ fn main() -> Result<()> {
         window.set_model_index(match state.config.model_variant {
             tendril_core::config::ModelVariant::Htdemucs => 0,
             tendril_core::config::ModelVariant::HtdemucsFineTuned => 1,
+            tendril_core::config::ModelVariant::HybridRoformer => 2,
         });
         window.set_preserve_full_mix(state.config.preserve_full_mix);
         window.set_create_instrumental(state.config.create_instrumental);

@@ -1,6 +1,9 @@
 # Mixture-consistency projection for Demucs stems.
 #
-# Usage: python -c <this file> <mix> <vocals> <drums> <bass> <other>
+# Usage: python -c <this file + "main()"> <mix> <vocals> <drums> <bass> <other>
+#
+# The Rust side appends the main() call, so the hybrid splitter can include
+# this file as a library and reuse project() without running main().
 #
 # Demucs's stems don't sum back to the mix exactly (htdemucs_ft, a bag of four
 # models, is noticeably worse at this than single-model htdemucs). This spreads
@@ -63,6 +66,26 @@ def project_chunk(x, stems, window):
     return torch.stack(out)
 
 
+def project(mix, stems):
+    """Project stems (K, C, T) onto mix (C, T); returns float32 (K, C, T)
+    whose sum equals mix to float precision. Works for any K."""
+    length = mix.shape[-1]
+    window = torch.hann_window(N_FFT)
+    x_all = torch.from_numpy(np.ascontiguousarray(mix, dtype=np.float32))
+    s_all = torch.from_numpy(np.ascontiguousarray(stems, dtype=np.float32))
+    out = np.empty(s_all.shape, dtype=np.float32)
+    with torch.no_grad():
+        for start in range(0, length, CHUNK):
+            end = min(start + CHUNK, length)
+            lo, hi = max(0, start - MARGIN), min(length, end + MARGIN)
+            proj = project_chunk(x_all[:, lo:hi], s_all[:, :, lo:hi], window)
+            out[:, :, start:end] = proj[:, :, start - lo : end - lo].numpy()
+
+    # Remove the STFT round-trip error so the sum is exact to float precision.
+    out += (mix - out.sum(axis=0)) / out.shape[0]
+    return out
+
+
 def main():
     mix_path, *stem_paths = sys.argv[1:]
     if len(stem_paths) != 4:
@@ -86,19 +109,7 @@ def main():
 
     before = sdr(mix, stems.sum(axis=0))
 
-    window = torch.hann_window(N_FFT)
-    x_all = torch.from_numpy(mix)
-    s_all = torch.from_numpy(stems)
-    out = np.empty_like(stems)
-    with torch.no_grad():
-        for start in range(0, length, CHUNK):
-            end = min(start + CHUNK, length)
-            lo, hi = max(0, start - MARGIN), min(length, end + MARGIN)
-            proj = project_chunk(x_all[:, lo:hi], s_all[:, :, lo:hi], window)
-            out[:, :, start:end] = proj[:, :, start - lo : end - lo].numpy()
-
-    # Remove the STFT round-trip error so the sum is exact to float precision.
-    out += (mix - out.sum(axis=0)) / out.shape[0]
+    out = project(mix, stems)
 
     after = sdr(mix, out.sum(axis=0))
 
@@ -107,6 +118,3 @@ def main():
 
     print(json.dumps({"sdr_before_db": before, "sdr_after_db": after}))
 
-
-if __name__ == "__main__":
-    main()
