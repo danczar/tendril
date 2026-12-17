@@ -28,17 +28,29 @@ pub use service::{Activity, DepsService, DepsSnapshot};
 pub use status::{Dep, DepState, DependencyStatus};
 pub use version_compare::version_eq_normalized;
 
-/// HTTP client timeouts for dependency downloads/checks.
-const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long a connection may take to open.
 const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a response may go without sending a byte before it's abandoned.
+const HTTP_STALL_TIMEOUT: Duration = Duration::from_secs(30);
+/// Overall cap for small API lookups (release metadata, version checks),
+/// applied per request. Never used for downloads.
+pub(crate) const API_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Build a reqwest client with sane timeouts.
+/// Build the reqwest client the dependency manager shares.
 ///
 /// Default `reqwest::Client::new()` has *no* timeout, so a stalled
-/// connection wedges the dep manager indefinitely.
+/// connection would wedge the dep manager indefinitely. But an overall cap
+/// is wrong for downloads: Python, ffmpeg and yt-dlp are tens of MB, which
+/// a slow connection can't finish in any fixed time. So the client only
+/// gives up on a connection that stalls; small API calls add their own
+/// overall cap with [`API_TIMEOUT`].
 pub(crate) fn build_client() -> reqwest::Client {
+    client_with(HTTP_STALL_TIMEOUT)
+}
+
+fn client_with(stall: Duration) -> reqwest::Client {
     reqwest::Client::builder()
-        .timeout(HTTP_TIMEOUT)
+        .read_timeout(stall)
         .connect_timeout(HTTP_CONNECT_TIMEOUT)
         .build()
         .unwrap_or_else(|_| reqwest::Client::new())
@@ -80,4 +92,84 @@ pub fn ffmpeg_binary_name() -> &'static str {
 #[cfg(not(target_os = "windows"))]
 pub fn ffmpeg_binary_name() -> &'static str {
     "ffmpeg"
+}
+
+#[cfg(test)]
+mod client_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// Serve one HTTP response whose body arrives in `chunks` pieces, `gap`
+    /// apart, then `stall` of silence before the last byte.
+    async fn slow_server(chunks: usize, gap: Duration, stall: Duration) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            let len = chunks + 1;
+            let head = format!("HTTP/1.1 200 OK\r\ncontent-length: {len}\r\n\r\n");
+            let _ = sock.write_all(head.as_bytes()).await;
+            for _ in 0..chunks {
+                tokio::time::sleep(gap).await;
+                let _ = sock.write_all(b"x").await;
+            }
+            tokio::time::sleep(stall).await;
+            let _ = sock.write_all(b"x").await;
+        });
+        format!("http://{addr}/")
+    }
+
+    #[tokio::test]
+    async fn slow_steady_download_is_not_cut_off() {
+        // ~2.4 s in total, far past the 0.5 s stall limit, but never silent
+        // for that long: it must complete.
+        let url = slow_server(12, Duration::from_millis(200), Duration::ZERO).await;
+        let body = client_with(Duration::from_millis(500))
+            .get(&url)
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert_eq!(body.len(), 13);
+    }
+
+    #[tokio::test]
+    async fn stalled_download_gives_up() {
+        let url = slow_server(2, Duration::from_millis(50), Duration::from_secs(5)).await;
+        let start = std::time::Instant::now();
+        let result = client_with(Duration::from_millis(500))
+            .get(&url)
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await;
+        assert!(result.is_err(), "a stalled body must fail");
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            start.elapsed()
+        );
+    }
+
+    /// The real client, on a download that takes ~20 s: longer than the old
+    /// 15 s cap. Slow, so run by hand: cargo test -- --ignored
+    #[tokio::test]
+    #[ignore]
+    async fn real_client_survives_a_20s_download() {
+        let url = slow_server(20, Duration::from_secs(1), Duration::ZERO).await;
+        let body = build_client()
+            .get(&url)
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert_eq!(body.len(), 21);
+    }
 }

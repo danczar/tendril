@@ -7,6 +7,7 @@ use crate::deps::github_release;
 pub async fn demucs_latest(client: &reqwest::Client) -> Option<String> {
     let resp = client
         .get("https://pypi.org/pypi/demucs/json")
+        .timeout(super::API_TIMEOUT)
         .send()
         .await
         .ok()?

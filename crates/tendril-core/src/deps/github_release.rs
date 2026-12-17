@@ -24,6 +24,7 @@ pub async fn latest_release(
     let resp = client
         .get(&url)
         .header("User-Agent", "tendril")
+        .timeout(super::API_TIMEOUT)
         .send()
         .await?
         .error_for_status()
@@ -45,6 +46,7 @@ pub async fn tagged_release(
     let resp = client
         .get(&url)
         .header("User-Agent", "tendril")
+        .timeout(super::API_TIMEOUT)
         .send()
         .await?
         .error_for_status()
