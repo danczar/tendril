@@ -27,6 +27,8 @@ pub(crate) const fn codec_args(format: OutputFormat) -> &'static [&'static str] 
         ],
         OutputFormat::Mp3 => &["-c:a", "libmp3lame", "-q:a", "0"],
         OutputFormat::Aac => &["-c:a", "aac", "-b:a", "320k"],
+        // Planar 16-bit is ALAC's own 16-bit input format.
+        OutputFormat::Alac => &["-c:a", "alac", "-sample_fmt", "s16p"],
     }
 }
 
@@ -99,6 +101,11 @@ mod tests {
             flac.contains(&"-sample_fmt") && flac.contains(&"s16"),
             "got: {flac:?}"
         );
+        let alac = codec_args(OutputFormat::Alac);
+        assert!(
+            alac.contains(&"alac") && alac.contains(&"s16p"),
+            "got: {alac:?}"
+        );
     }
 
     #[test]
@@ -120,6 +127,7 @@ mod tests {
             OutputFormat::Flac,
             OutputFormat::Mp3,
             OutputFormat::Aac,
+            OutputFormat::Alac,
         ] {
             for arg in codec_args(format) {
                 assert!(

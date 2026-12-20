@@ -34,6 +34,8 @@ pub enum OutputFormat {
     Flac,
     Mp3,
     Aac,
+    /// Apple Lossless in an .m4a container, stored as `alac`.
+    Alac,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,7 +65,8 @@ impl OutputFormat {
             OutputFormat::Wav => "wav",
             OutputFormat::Flac => "flac",
             OutputFormat::Mp3 => "mp3",
-            OutputFormat::Aac => "m4a",
+            // Both live in .m4a, the standard container for each.
+            OutputFormat::Aac | OutputFormat::Alac => "m4a",
         }
     }
 }
@@ -212,6 +215,26 @@ mod tests {
         assert!(dir.join(Config::BAD_FILENAME).exists());
         assert!(!path.exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn output_format_names_in_settings_file() {
+        for (name, format, ext) in [
+            ("wav", OutputFormat::Wav, "wav"),
+            ("flac", OutputFormat::Flac, "flac"),
+            ("mp3", OutputFormat::Mp3, "mp3"),
+            ("aac", OutputFormat::Aac, "m4a"),
+            ("alac", OutputFormat::Alac, "m4a"),
+        ] {
+            let cfg: Config = toml::from_str(&format!("output_format = \"{name}\"")).unwrap();
+            assert_eq!(cfg.output_format, format);
+            assert_eq!(format.extension(), ext);
+            let saved = toml::to_string(&cfg).unwrap();
+            assert!(
+                saved.contains(&format!("output_format = \"{name}\"")),
+                "{saved}"
+            );
+        }
     }
 
     #[test]

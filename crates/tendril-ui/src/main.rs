@@ -48,8 +48,9 @@ fn main() -> Result<()> {
         window.set_format_index(match state.config.output_format {
             tendril_core::config::OutputFormat::Wav => 0,
             tendril_core::config::OutputFormat::Flac => 1,
-            tendril_core::config::OutputFormat::Mp3 => 2,
-            tendril_core::config::OutputFormat::Aac => 3,
+            tendril_core::config::OutputFormat::Alac => 2,
+            tendril_core::config::OutputFormat::Mp3 => 3,
+            tendril_core::config::OutputFormat::Aac => 4,
         });
         window.set_gpu_index(match state.config.gpu_backend {
             tendril_core::config::GpuBackend::Cpu => 1,

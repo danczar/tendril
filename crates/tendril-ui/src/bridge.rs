@@ -733,8 +733,9 @@ fn connect_settings(window: &MainWindow, state: SharedState) {
 
         s.config.output_format = match w.get_format_index() {
             0 => tendril_core::config::OutputFormat::Wav,
-            2 => tendril_core::config::OutputFormat::Mp3,
-            3 => tendril_core::config::OutputFormat::Aac,
+            2 => tendril_core::config::OutputFormat::Alac,
+            3 => tendril_core::config::OutputFormat::Mp3,
+            4 => tendril_core::config::OutputFormat::Aac,
             _ => tendril_core::config::OutputFormat::Flac,
         };
         s.config.gpu_backend = match w.get_gpu_index() {

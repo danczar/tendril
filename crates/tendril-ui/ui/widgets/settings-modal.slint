@@ -139,7 +139,7 @@ export component SettingsModal inherits Rectangle {
                     }
 
                     SegmentedSelect {
-                        model: ["WAV", "FLAC", "MP3", "AAC"];
+                        model: ["WAV", "FLAC", "ALAC", "MP3", "AAC"];
                         current-index <=> root.format-index;
                         selected(idx) => { root.settings-changed(); }
                     }
