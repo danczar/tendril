@@ -15,6 +15,15 @@ fn main() -> Result<()> {
     init_logging(&dirs);
     tracing::info!("Starting Tendril v{}", env!("CARGO_PKG_VERSION"));
 
+    // Off the main thread: leftovers can be many large files.
+    {
+        let dirs = dirs.clone();
+        std::thread::spawn(move || {
+            use tendril_core::pipeline::sweep;
+            sweep::sweep_stale(&dirs.cache_dir, &dirs.models_dir(), sweep::MIN_AGE);
+        });
+    }
+
     let config = tendril_core::config::Config::load(&dirs.config_dir)?;
 
     let yt = tendril_core::youtube::search::client(&dirs.cache_dir)?;
@@ -23,7 +32,7 @@ fn main() -> Result<()> {
     let rt = tokio::runtime::Runtime::new()?;
 
     // Probes installed dependencies, then silently fetches missing
-    // ffmpeg/yt-dlp and runs the daily yt-dlp update check.
+    // ffmpeg/yt-dlp/Deno and runs the daily yt-dlp update check.
     let deps = tendril_core::deps::DepsService::start(dirs.clone(), rt.handle().clone());
 
     // Build shared state

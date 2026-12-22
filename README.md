@@ -25,7 +25,7 @@ Tendril is a desktop app that splits audio tracks into individual stems using [D
 - **Search YouTube** and download audio directly, or process local files
 - **Separate into 4 stems**: vocals, drums, bass, other
 - **Create an instrumental mix** (drums + bass + other), optional
-- **Loudness-normalize** every output to a target LUFS (default -14, EBU R128 two-pass)
+- **Loudness-normalize** every output to a target LUFS (default -14, EBU R128) with one fixed gain, capped so peaks stay below -1.5 dBTP
 - **Export** to WAV, FLAC, MP3, or AAC
 - **GPU-accelerated** — MPS on Apple Silicon, CUDA on NVIDIA GPUs, automatic detection
 - **Self-contained** — manages its own dependencies at runtime
@@ -37,6 +37,7 @@ Download the latest release for your platform from the [GitHub Releases](https:/
 On first launch, Tendril will automatically download:
 - **ffmpeg** — audio format conversion (skipped if a working system ffmpeg is installed; Tendril never modifies it)
 - **yt-dlp** — YouTube audio downloads
+- **Deno** — JavaScript runtime yt-dlp needs for YouTube
 
 Click the download icon in the app header to install the heavier dependencies:
 - **Python** (standalone, won't touch your system install)
@@ -46,7 +47,7 @@ Click the download icon in the app header to install the heavier dependencies:
 How each dependency stays current:
 - **yt-dlp** updates itself in the background, at most once a day, since YouTube changes break old releases.
 - **demucs** shows an update arrow when a new release is out. Updates never change PyTorch; if a new demucs needs a different PyTorch, or fails to load after updating, Tendril stays on (or rolls back to) the working version.
-- **Python**, **PyTorch** and the bundled ffmpeg are fixed per Tendril release. If one is missing or at the wrong version, the panel offers **Install** or **Repair**.
+- **Python**, **PyTorch**, **Deno** and the bundled ffmpeg are fixed per Tendril release. If one is missing or at the wrong version, the panel offers **Install** or **Repair**.
 
 Dependency changes never happen mid-job: an install or update waits for the running job to finish.
 

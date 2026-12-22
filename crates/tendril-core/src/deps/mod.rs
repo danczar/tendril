@@ -1,5 +1,6 @@
 //! External tools Tendril depends on: a managed Python environment (Python,
-//! PyTorch, demucs), yt-dlp, and ffmpeg (managed, or the user's own).
+//! PyTorch, demucs), yt-dlp, the Deno it runs JavaScript with, and ffmpeg
+//! (managed, or the user's own).
 //!
 //! Update policy:
 //! - Python and PyTorch are pinned per Tendril release; a mismatch is shown
@@ -8,12 +9,14 @@
 //!   update that doesn't load is rolled back.
 //! - yt-dlp floats and updates itself daily, since YouTube changes break
 //!   old releases.
+//! - Deno is pinned. Jobs still run without it, since yt-dlp mostly can.
 //! - A system ffmpeg is never touched; the managed macOS/Linux build is
 //!   pinned, the Windows build is installed once.
 //!
 //! [`DepsService`] owns all of it; see `service.rs`.
 
 pub mod demucs_bundle;
+pub mod deno;
 pub mod ffmpeg;
 pub mod github_release;
 pub mod service;

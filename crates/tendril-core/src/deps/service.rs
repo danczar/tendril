@@ -20,7 +20,7 @@ use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock, mpsc, wat
 
 use super::demucs_bundle::{self, DemucsUpdate};
 use super::status::{Dep, DepState, DependencyStatus};
-use super::{ffmpeg, update_check, version_compare, ytdlp};
+use super::{deno, ffmpeg, update_check, version_compare, ytdlp};
 use crate::dirs::AppDirs;
 use crate::error::DependencyError;
 
@@ -64,7 +64,8 @@ impl DepsSnapshot {
     }
 
     /// Whether a job can run: the Python stack at its pins, plus some
-    /// working ffmpeg and yt-dlp.
+    /// working ffmpeg and yt-dlp. Deno only makes yt-dlp more reliable, so a
+    /// failed Deno install doesn't block jobs.
     pub fn ready(&self) -> bool {
         [Dep::Python, Dep::PyTorch, Dep::Demucs]
             .into_iter()
@@ -96,7 +97,7 @@ impl DepsSnapshot {
 
 enum Op {
     /// Install everything missing or mismatched. `heavy` includes the
-    /// Python/PyTorch/demucs stack; without it only ffmpeg and yt-dlp, which
+    /// Python/PyTorch/demucs stack; without it only ffmpeg, yt-dlp and Deno, which
     /// are small enough to fetch silently at startup.
     Install {
         heavy: bool,
@@ -136,7 +137,7 @@ pub struct DepsService {
 
 impl DepsService {
     /// Start the worker, probe what's installed, then silently fetch any
-    /// missing ffmpeg/yt-dlp and run the daily yt-dlp update check.
+    /// missing ffmpeg/yt-dlp/Deno and run the daily yt-dlp update check.
     pub fn start(dirs: AppDirs, rt: Handle) -> Self {
         // Superseded by live probing; nothing reads it any more.
         let _ = std::fs::remove_file(dirs.data_dir.join("versions.json"));
@@ -333,16 +334,26 @@ impl Inner {
     }
 
     async fn run(&self, op: Op) {
-        match op {
+        let gate = match op {
             Op::Install { heavy } => self.install(heavy).await,
             Op::Update(dep) => self.update(dep).await,
             Op::AutoUpdateYtdlp => self.auto_update_ytdlp().await,
-        }
-        self.set_activity(Activity::Idle);
-        self.reprobe().await;
+        };
+        self.finish(gate).await;
     }
 
-    async fn install(&self, heavy: bool) {
+    /// Publish what's installed now, and only then let waiting jobs in. A job
+    /// checks `ready()` as soon as it gets the gate, so opening it any earlier
+    /// would fail that job on the status from before the operation.
+    async fn finish(&self, gate: Option<OwnedRwLockWriteGuard<()>>) {
+        self.reprobe().await;
+        self.set_activity(Activity::Idle);
+        drop(gate);
+    }
+
+    // The operations below return the gate if they took it, for `finish`.
+
+    async fn install(&self, heavy: bool) -> Option<OwnedRwLockWriteGuard<()>> {
         let items = self.reprobe().await;
         let needs = |dep: Dep| {
             items
@@ -356,11 +367,12 @@ impl Inner {
         let demucs = heavy && (torch || needs(Dep::Demucs));
         let ffmpeg = needs(Dep::Ffmpeg);
         let ytdlp = needs(Dep::YtDlp);
-        if !(python || torch || demucs || ffmpeg || ytdlp) {
-            return;
+        let deno = needs(Dep::Deno);
+        if !(python || torch || demucs || ffmpeg || ytdlp || deno) {
+            return None;
         }
 
-        let _gate = self.exclusive().await;
+        let gate = self.exclusive().await;
         {
             let mut s = self.shared();
             for (dep, on) in [
@@ -369,6 +381,7 @@ impl Inner {
                 (Dep::Demucs, demucs),
                 (Dep::Ffmpeg, ffmpeg),
                 (Dep::YtDlp, ytdlp),
+                (Dep::Deno, deno),
             ] {
                 if on {
                     s.errors.remove(&dep);
@@ -399,7 +412,7 @@ impl Inner {
             );
         }
 
-        // ffmpeg and yt-dlp don't depend on the Python stack.
+        // The standalone tools don't depend on the Python stack.
         if ffmpeg {
             self.working(0.0, "Installing ffmpeg...");
             let result = ffmpeg::install_managed(&self.client, &self.dirs.bin_dir()).await;
@@ -412,12 +425,18 @@ impl Inner {
                 .map(|_| ());
             self.record(Dep::YtDlp, result);
         }
+        if deno {
+            self.working(0.0, "Installing Deno...");
+            let result = deno::install(&self.client, &self.dirs.bin_dir()).await;
+            self.record(Dep::Deno, result);
+        }
+        Some(gate)
     }
 
-    async fn update(&self, dep: Dep) {
+    async fn update(&self, dep: Dep) -> Option<OwnedRwLockWriteGuard<()>> {
         match dep {
             Dep::Demucs => {
-                let _gate = self.exclusive().await;
+                let gate = self.exclusive().await;
                 self.shared().errors.remove(&dep);
                 let latest = self.shared().latest.get(&dep).cloned();
                 let progress = |f: f32, msg: &str| self.working(f, msg);
@@ -437,13 +456,15 @@ impl Inner {
                         self.record(dep, Err(e));
                     }
                 }
+                Some(gate)
             }
             Dep::YtDlp => {
-                let _gate = self.exclusive().await;
+                let gate = self.exclusive().await;
                 self.update_ytdlp().await;
+                Some(gate)
             }
             // Pinned: changed only by Install/Repair.
-            Dep::Python | Dep::PyTorch | Dep::Ffmpeg => {}
+            Dep::Python | Dep::PyTorch | Dep::Deno | Dep::Ffmpeg => None,
         }
     }
 
@@ -463,15 +484,13 @@ impl Inner {
 
     /// At most once a day: if a newer yt-dlp exists, install it. YouTube
     /// changes break old yt-dlp releases, so this one keeps itself current.
-    async fn auto_update_ytdlp(&self) {
+    async fn auto_update_ytdlp(&self) -> Option<OwnedRwLockWriteGuard<()>> {
         let state = PersistedState::load(&self.dirs);
         let now = unix_now();
         if now.saturating_sub(state.ytdlp_checked) < YTDLP_AUTO_UPDATE_INTERVAL.as_secs() {
-            return;
+            return None;
         }
-        let Some(latest) = update_check::ytdlp_latest(&self.client).await else {
-            return;
-        };
+        let latest = update_check::ytdlp_latest(&self.client).await?;
         self.shared().latest.insert(Dep::YtDlp, latest.clone());
         self.publish();
         save_ytdlp_checked(&self.dirs);
@@ -484,13 +503,14 @@ impl Inner {
             .filter(|s| s.state == DepState::Installed)
             .and_then(|s| s.version);
         // Missing yt-dlp is Install's job; an up-to-date one needs nothing.
-        let Some(installed) = installed else { return };
+        let installed = installed?;
         if version_compare::version_eq_normalized(&installed, &latest) {
-            return;
+            return None;
         }
         tracing::info!("Auto-updating yt-dlp {installed} -> {latest}");
-        let _gate = self.exclusive().await;
+        let gate = self.exclusive().await;
         self.update_ytdlp().await;
+        Some(gate)
     }
 }
 
@@ -546,7 +566,7 @@ mod tests {
         }
     }
 
-    fn snapshot(states: [DepState; 5]) -> DepsSnapshot {
+    fn snapshot(states: [DepState; 6]) -> DepsSnapshot {
         DepsSnapshot {
             items: Dep::ALL
                 .into_iter()
@@ -559,18 +579,74 @@ mod tests {
         }
     }
 
+    /// A job let in after an install must see the new status, not the old.
+    #[tokio::test]
+    async fn status_is_refreshed_before_waiting_jobs_run() {
+        let root = std::env::temp_dir().join(format!("tendril-gate-test-{}", std::process::id()));
+        let dirs = AppDirs {
+            config_dir: root.clone(),
+            data_dir: root.clone(),
+            cache_dir: root,
+        };
+        let (ops, _ops_rx) = mpsc::unbounded_channel();
+        let (snapshot_tx, _) = watch::channel(DepsSnapshot {
+            items: Vec::new(),
+            probed: false,
+            activity: Activity::Idle,
+            checking: false,
+        });
+        let service = DepsService {
+            inner: Arc::new(Inner {
+                dirs,
+                client: super::super::build_client(),
+                rt: Handle::current(),
+                ops,
+                snapshot: snapshot_tx,
+                gate: Arc::new(RwLock::new(())),
+                shared: Mutex::new(Shared {
+                    probed: Vec::new(),
+                    probed_once: false,
+                    latest: HashMap::new(),
+                    errors: HashMap::new(),
+                    held: HashMap::new(),
+                    activity: Activity::Idle,
+                    checking: false,
+                }),
+            }),
+        };
+
+        let gate = service.inner.exclusive().await;
+        let job = service.clone();
+        let job = tokio::spawn(async move {
+            let _guard = job.job_guard().await;
+            job.snapshot()
+        });
+        tokio::task::yield_now().await;
+        service.inner.finish(Some(gate)).await;
+
+        let seen = job.await.unwrap();
+        assert!(seen.probed, "job ran before the status was refreshed");
+        assert!(!seen.busy());
+    }
+
     #[test]
     fn readiness_accepts_system_ffmpeg_but_not_a_mismatched_torch() {
         use DepState::*;
-        let ok = snapshot([Installed, Installed, Installed, Installed, System]);
+        let ok = snapshot([
+            Installed, Installed, Installed, Installed, Installed, System,
+        ]);
         assert!(ok.ready());
         assert_eq!(ok.install_action(), None);
 
-        let bad_torch = snapshot([Installed, Mismatch, Installed, Installed, System]);
+        let no_deno = snapshot([Installed, Installed, Installed, Installed, Missing, System]);
+        assert!(no_deno.ready());
+        assert!(no_deno.needs_install());
+
+        let bad_torch = snapshot([Installed, Mismatch, Installed, Installed, Installed, System]);
         assert!(!bad_torch.ready());
         assert_eq!(bad_torch.install_action(), Some("Repair Dependencies"));
 
-        let fresh = snapshot([Missing, Missing, Missing, Installed, Mismatch]);
+        let fresh = snapshot([Missing, Missing, Missing, Installed, Installed, Mismatch]);
         assert_eq!(fresh.install_action(), Some("Install Dependencies"));
     }
 }

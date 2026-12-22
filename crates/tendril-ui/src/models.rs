@@ -94,6 +94,15 @@ pub fn build_queue_items(
                 job_id: job.id as i32,
                 title: SharedString::from(job.source.display_name()),
                 stage: SharedString::from(stage_label),
+                detail: match progress.stage {
+                    // What the split is doing (including the one-time model
+                    // download), and why a job failed. The other stages'
+                    // messages only repeat their label.
+                    PipelineStage::Splitting | PipelineStage::Failed => {
+                        SharedString::from(&progress.message)
+                    }
+                    _ => SharedString::default(),
+                },
                 progress: progress.fraction,
                 stage_color,
                 thumbnail,

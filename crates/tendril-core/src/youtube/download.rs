@@ -1,7 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-
-use tokio::io::{AsyncBufReadExt, BufReader};
+use std::time::Duration;
 
 use crate::error::YoutubeError;
 
@@ -9,13 +8,72 @@ use crate::error::YoutubeError;
 /// but writes its error to stdout (or nowhere obvious) instead of stderr.
 const TAIL_LINES: usize = 40;
 
+/// How many times to run yt-dlp when YouTube refuses the download.
+const ATTEMPTS: u32 = 3;
+/// Pause before the second attempt; the third waits twice as long.
+const RETRY_DELAY: Duration = Duration::from_secs(2);
+
 /// Download a YouTube video's audio as FLAC at 44.1 kHz using yt-dlp.
 ///
 /// We keep a lossless copy of the decoded source so the optional preserved
 /// full mix never goes through a lossy→lossy reencode, and we pin 44.1 kHz
 /// to match Demucs's native rate so the full mix and instrumental line up.
+///
+/// YouTube sporadically answers a brand-new download link with 403. yt-dlp
+/// treats that as final, but running it again gets a new link that works, so
+/// that is what happens here. Any other failure is returned at once.
+///
+/// `deno_bin` is the JavaScript runtime for yt-dlp. If it isn't there, yt-dlp
+/// looks for one on PATH and otherwise makes do without.
 pub async fn download_audio(
     ytdlp_bin: &Path,
+    deno_bin: &Path,
+    ffmpeg_dir: &Path,
+    video_id: &str,
+    output_dir: &Path,
+) -> Result<PathBuf, YoutubeError> {
+    download_with_retries(
+        ytdlp_bin,
+        deno_bin,
+        ffmpeg_dir,
+        video_id,
+        output_dir,
+        RETRY_DELAY,
+    )
+    .await
+}
+
+async fn download_with_retries(
+    ytdlp_bin: &Path,
+    deno_bin: &Path,
+    ffmpeg_dir: &Path,
+    video_id: &str,
+    output_dir: &Path,
+    delay: Duration,
+) -> Result<PathBuf, YoutubeError> {
+    let mut attempt = 1;
+    loop {
+        match download_once(ytdlp_bin, deno_bin, ffmpeg_dir, video_id, output_dir).await {
+            Err(e) if attempt < ATTEMPTS && is_refusal(&e) => {
+                tracing::warn!(
+                    "YouTube refused the download of {video_id} (attempt {attempt}/{ATTEMPTS}); \
+                     trying again with a new link"
+                );
+                tokio::time::sleep(delay * attempt).await;
+                attempt += 1;
+            }
+            result => return result,
+        }
+    }
+}
+
+fn is_refusal(e: &YoutubeError) -> bool {
+    matches!(e, YoutubeError::Process { stderr, .. } if stderr.contains("HTTP Error 403"))
+}
+
+async fn download_once(
+    ytdlp_bin: &Path,
+    deno_bin: &Path,
     ffmpeg_dir: &Path,
     video_id: &str,
     output_dir: &Path,
@@ -31,7 +89,13 @@ pub async fn download_audio(
 
     tracing::debug!("[yt-dlp] downloading {url}");
 
-    let mut child = crate::process::command(ytdlp_bin)
+    let mut cmd = crate::process::command(ytdlp_bin);
+    if deno_bin.exists() {
+        let mut runtime = std::ffi::OsString::from("deno:");
+        runtime.push(deno_bin);
+        cmd.arg("--js-runtimes").arg(runtime);
+    }
+    let mut child = cmd
         .args([
             "-f",
             "bestaudio",
@@ -65,7 +129,7 @@ pub async fn download_audio(
     let stdout_task = child.stdout.take().map(|s| {
         tokio::spawn(async move {
             let mut tail: Vec<String> = Vec::new();
-            let mut lines = BufReader::new(s).lines();
+            let mut lines = crate::process::lossy_lines(s);
             while let Ok(Some(line)) = lines.next_line().await {
                 tracing::debug!("[yt-dlp] {line}");
                 tail.push(line);
@@ -80,7 +144,7 @@ pub async fn download_audio(
     let stderr_task = child.stderr.take().map(|s| {
         tokio::spawn(async move {
             let mut buf = String::new();
-            let mut lines = BufReader::new(s).lines();
+            let mut lines = crate::process::lossy_lines(s);
             while let Ok(Some(line)) = lines.next_line().await {
                 tracing::debug!("[yt-dlp] stderr: {line}");
                 buf.push_str(&line);
@@ -129,5 +193,67 @@ pub async fn download_audio(
                  Last yt-dlp output:\n{tail}"
             ),
         })
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// Run against a stand-in yt-dlp that logs each call, fails with `error`
+    /// for its first `failures` calls, then succeeds. Returns the result and
+    /// the logged calls.
+    async fn run(
+        label: &str,
+        failures: u32,
+        error: &str,
+    ) -> (Result<PathBuf, YoutubeError>, Vec<String>) {
+        let dir = std::env::temp_dir().join(format!("tendril-dl-{label}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tool, deno, calls) = (dir.join("yt-dlp"), dir.join("deno"), dir.join("calls"));
+        std::fs::write(&deno, "").unwrap();
+        std::fs::write(
+            &tool,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> '{calls}'\n\
+                 if [ $(wc -l < '{calls}') -le {failures} ]; then echo '{error}' >&2; exit 1; fi\n\
+                 echo audio > '{out}'\n",
+                calls = calls.display(),
+                out = dir.join("abc.flac").display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let result = download_with_retries(&tool, &deno, &dir, "abc", &dir, Duration::ZERO).await;
+        let calls = std::fs::read_to_string(&calls).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        (result, calls.lines().map(String::from).collect())
+    }
+
+    const REFUSED: &str = "ERROR: unable to download video data: HTTP Error 403: Forbidden";
+
+    #[tokio::test]
+    async fn refused_downloads_are_tried_again() {
+        let (result, calls) = run("retry", 2, REFUSED).await;
+        assert!(result.is_ok(), "got: {result:?}");
+        assert_eq!(calls.len(), 3);
+        assert!(calls[0].starts_with("--js-runtimes deno:/"), "{}", calls[0]);
+    }
+
+    #[tokio::test]
+    async fn refusals_are_reported_after_the_last_attempt() {
+        let (result, calls) = run("give-up", 9, REFUSED).await;
+        assert!(result.unwrap_err().to_string().contains("403"));
+        assert_eq!(calls.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn other_failures_are_not_retried() {
+        let (result, calls) = run("final", 9, "ERROR: Video unavailable").await;
+        assert!(result.is_err());
+        assert_eq!(calls.len(), 1);
     }
 }

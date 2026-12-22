@@ -9,16 +9,18 @@ pub enum Dep {
     PyTorch,
     Demucs,
     YtDlp,
+    Deno,
     Ffmpeg,
 }
 
 impl Dep {
     /// Display order in the dependency panel.
-    pub const ALL: [Dep; 5] = [
+    pub const ALL: [Dep; 6] = [
         Dep::Python,
         Dep::PyTorch,
         Dep::Demucs,
         Dep::YtDlp,
+        Dep::Deno,
         Dep::Ffmpeg,
     ];
 
@@ -28,6 +30,7 @@ impl Dep {
             Dep::PyTorch => "PyTorch",
             Dep::Demucs => "demucs",
             Dep::YtDlp => "yt-dlp",
+            Dep::Deno => "Deno",
             Dep::Ffmpeg => "ffmpeg",
         }
     }
@@ -170,6 +173,21 @@ fn probe(dirs: &AppDirs, dep: Dep) -> DependencyStatus {
             if bin.exists() {
                 s.state = DepState::Installed;
                 s.version = super::ytdlp::installed_version(&bin);
+                s.location = Some(bin);
+            }
+            s
+        }
+        Dep::Deno => {
+            let bin = super::deno::path(&dirs.bin_dir());
+            let mut s = DependencyStatus::new(dep, DepState::Missing);
+            s.required_version = Some(super::deno::DENO_VERSION.into());
+            if bin.exists() {
+                s.version = super::deno::version(&bin);
+                s.state = if s.version.as_deref() == Some(super::deno::DENO_VERSION) {
+                    DepState::Installed
+                } else {
+                    DepState::Mismatch
+                };
                 s.location = Some(bin);
             }
             s

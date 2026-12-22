@@ -45,13 +45,21 @@ pub async fn normalize(
 
     let measurement = measure(ffmpeg_bin, input, target_lufs).await;
     let filter = match &measurement {
-        Some(m) => loudnorm::apply_filter(target_lufs, m),
+        Some(m) => {
+            let gain = loudnorm::gain_db(target_lufs, m);
+            tracing::info!(
+                "loudness: {:.1} LUFS, peak {:.1} dBTP; applying {gain:+.2} dB",
+                m.input_i,
+                m.input_tp
+            );
+            loudnorm::gain_filter(gain)
+        }
         None => {
             tracing::warn!(
-                "loudnorm measurement failed for {}; falling back to single-pass",
+                "couldn't measure the loudness of {} (silent?); leaving its level alone",
                 input.display()
             );
-            loudnorm::loudnorm_filter(target_lufs)
+            loudnorm::gain_filter(0.0)
         }
     };
 
@@ -61,9 +69,7 @@ pub async fn normalize(
         .arg(input)
         .arg("-vn")
         .args(["-af", &filter])
-        // loudnorm resamples to 192 kHz internally and leaves its output pad
-        // there, so without an explicit -ar the normalized file (and every
-        // stem Demucs derives from it) silently becomes 192 kHz.
+        // Keep the source's own rate, whatever the filter chain does.
         .args(["-ar", &sample_rate.to_string()])
         // 24-bit so the post-gain signal isn't requantized back onto the
         // source's 16-bit grid before Demucs ever sees it. compression_level 0

@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::AsyncWriteExt;
 use tokio::sync::watch;
 
 use super::engine::StemOutput;
@@ -300,7 +300,7 @@ async fn read_stderr(
     progress_tx: Option<Arc<watch::Sender<ProgressEvent>>>,
 ) -> String {
     let mut log = String::new();
-    let mut lines = BufReader::new(stderr).lines();
+    let mut lines = crate::process::lossy_lines(stderr);
     while let Ok(Some(line)) = lines.next_line().await {
         match parse_progress(&line) {
             Some(event) => {

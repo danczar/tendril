@@ -8,6 +8,7 @@ use tokio::runtime::Handle;
 
 use tendril_core::deps::{Activity, Dep, DepState, DependencyStatus, DepsService, DepsSnapshot};
 use tendril_core::pipeline::orchestrator::PipelineContext;
+use tendril_core::pipeline::output_folder;
 use tendril_core::progress::PipelineStage;
 
 use crate::MainWindow;
@@ -91,6 +92,7 @@ fn apply_queue_to_model(
         if old.job_id == new_items[i].job_id {
             if old.progress != new_items[i].progress
                 || old.stage != new_items[i].stage
+                || old.detail != new_items[i].detail
                 || old.stage_color != new_items[i].stage_color
             {
                 model.set_row_data(i, new_items[i].clone());
@@ -145,11 +147,13 @@ pub fn start_pipeline_runner(state: SharedState, rt: Handle, weak: slint::Weak<M
                             .dirs
                             .bin_dir()
                             .join(tendril_core::deps::ytdlp_binary_name()),
+                        deno_bin: tendril_core::deps::deno::path(&s.dirs.bin_dir()),
                         ffmpeg_bin: std::path::PathBuf::new(),
                         python_bin: s.dirs.python_bin(),
                         models_dir: s.dirs.models_dir(),
                         cache_dir: s.dirs.cache_dir.clone(),
                         output_dir: s.config.output_dir.clone(),
+                        local_outputs: s.dirs.data_dir.join(output_folder::INDEX_FILE),
                         output_format: s.config.output_format,
                         gpu_backend: s.config.gpu_backend,
                         model_variant: s.config.model_variant,
@@ -185,7 +189,7 @@ pub fn start_pipeline_runner(state: SharedState, rt: Handle, weak: slint::Weak<M
                             let _ = progress_tx.send(tendril_core::progress::ProgressEvent {
                                 stage: PipelineStage::Failed,
                                 fraction: 0.0,
-                                message: e.to_string(),
+                                message: e.summary(),
                             });
                         }
                     }
@@ -686,11 +690,11 @@ fn connect_open_queue_folder(window: &MainWindow, state: SharedState) {
         let Some(job) = s.queue.iter().find(|j| j.id == job_id as u64) else {
             return;
         };
-        let folder = tendril_core::pipeline::job::output_folder_name(
-            job.source.display_name(),
-            job.source.video_id(),
+        let path = output_folder::locate(
+            &s.config.output_dir,
+            &job.source,
+            &s.dirs.data_dir.join(output_folder::INDEX_FILE),
         );
-        let path = s.config.output_dir.join(&folder);
         if path.exists() {
             tracing::info!("Opening folder: {}", path.display());
             open_in_file_browser(&path);

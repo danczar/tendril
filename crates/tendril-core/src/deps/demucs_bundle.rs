@@ -5,8 +5,6 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use tokio::io::{AsyncBufReadExt, BufReader};
-
 use crate::dirs::AppDirs;
 use crate::error::DependencyError;
 
@@ -379,7 +377,7 @@ async fn pip_install(
     let stderr_task = tokio::spawn(async move {
         let mut buf = String::new();
         if let Some(s) = stderr {
-            let mut lines = BufReader::new(s).lines();
+            let mut lines = crate::process::lossy_lines(s);
             while let Ok(Some(line)) = lines.next_line().await {
                 tracing::debug!(target: "deps::pip", "stderr: {line}");
                 buf.push_str(&line);
@@ -390,7 +388,7 @@ async fn pip_install(
     });
 
     if let Some(s) = stdout {
-        let mut lines = BufReader::new(s).lines();
+        let mut lines = crate::process::lossy_lines(s);
         while let Ok(Some(line)) = lines.next_line().await {
             tracing::debug!(target: "deps::pip", "{line}");
             let trimmed = line.trim();

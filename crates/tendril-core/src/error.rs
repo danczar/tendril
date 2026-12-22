@@ -120,4 +120,37 @@ pub enum PipelineError {
     DependenciesMissing,
 }
 
+impl PipelineError {
+    /// One line for the queue row. Tool failures carry the tool's whole
+    /// output, and the actual error is its last line; the rest is in the log.
+    pub fn summary(&self) -> String {
+        match self {
+            PipelineError::StageFailed { stage, message } => {
+                let reason = message
+                    .lines()
+                    .map(str::trim)
+                    .rfind(|line| !line.is_empty())
+                    .unwrap_or("unknown error");
+                format!("{stage}: {reason}")
+            }
+            other => other.to_string(),
+        }
+    }
+}
+
 pub type Result<T> = std::result::Result<T, Error>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn summary_is_the_last_line_of_tool_output() {
+        let e = PipelineError::StageFailed {
+            stage: "download".into(),
+            message: "yt-dlp process exited with code 1: WARNING: x\nERROR: Video unavailable\n\n"
+                .into(),
+        };
+        assert_eq!(e.summary(), "download: ERROR: Video unavailable");
+    }
+}

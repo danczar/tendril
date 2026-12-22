@@ -5,6 +5,8 @@ export struct QueueItemData {
     job-id: int,
     title: string,
     stage: string,
+    // Shown after the stage: split progress text, or why the job failed.
+    detail: string,
     progress: float,
     stage-color: color,
     thumbnail: image,
@@ -98,9 +100,11 @@ export component QueueItem inherits Rectangle {
 
             // Stage label
             Text {
-                text: root.data.stage;
+                text: root.data.detail == "" ? root.data.stage
+                    : root.data.stage + " \u{2014} " + root.data.detail;
                 color: root.data.stage-color;
                 font-size: Theme.text-sm;
+                overflow: elide;
             }
 
             // Progress bar

@@ -12,11 +12,15 @@ use crate::progress::{PipelineStage, ProgressEvent};
 /// All paths and config the pipeline needs to run a job.
 pub struct PipelineContext {
     pub ytdlp_bin: std::path::PathBuf,
+    pub deno_bin: std::path::PathBuf,
     pub ffmpeg_bin: std::path::PathBuf,
     pub python_bin: std::path::PathBuf,
     pub models_dir: std::path::PathBuf,
     pub cache_dir: std::path::PathBuf,
     pub output_dir: std::path::PathBuf,
+    /// Index of which local file each output folder came from; see
+    /// [`crate::pipeline::output_folder`].
+    pub local_outputs: std::path::PathBuf,
     pub output_format: OutputFormat,
     pub gpu_backend: GpuBackend,
     pub model_variant: ModelVariant,
@@ -114,6 +118,7 @@ async fn run_inner(
                 &cancel_rx,
                 crate::youtube::download::download_audio(
                     &ctx.ytdlp_bin,
+                    &ctx.deno_bin,
                     &ffmpeg_dir,
                     video_id,
                     &download_dir,
@@ -133,9 +138,8 @@ async fn run_inner(
 
     // Build the final output dir up front so we can write the full mix
     // before the (long) splitting stage runs.
-    let song_name =
-        crate::pipeline::job::output_folder_name(source.display_name(), source.video_id());
-    let final_dir = ctx.output_dir.join(&song_name);
+    let final_dir =
+        crate::pipeline::output_folder::claim(&ctx.output_dir, source, &ctx.local_outputs);
     if !final_dir.exists() {
         temps.created_output_dir = Some(final_dir.clone());
     }
