@@ -6,13 +6,15 @@ export component SettingsModal inherits Rectangle {
     in-out property <bool> showing;
     in-out property <int> format-index: 1;
     in-out property <int> gpu-index: 0;
-    in-out property <int> model-index: 1;
+    in-out property <int> model-index: 0;
+    in property <bool> model-missing: false;
     in-out property <string> output-dir: "";
     in-out property <bool> preserve-full-mix: false;
     in-out property <bool> create-instrumental: true;
     in-out property <int> target-lufs: -14;
     callback settings-changed();
     callback browse-output-dir();
+    callback open-deps();
     callback close();
 
     // LUFS bounds: -30 is roughly the quietest streaming preset users tolerate,
@@ -351,18 +353,30 @@ export component SettingsModal inherits Rectangle {
                     }
 
                     SegmentedSelect {
-                        model: ["Demucs", "Demucs FT", "Hybrid HQ"];
+                        model: ["Stem Fission", "Demucs FT", "Demucs"];
                         current-index <=> root.model-index;
                         selected(idx) => { root.settings-changed(); }
                     }
 
                     Text {
-                        text: root.model-index == 0 ? "Fastest. Good for quick, rough stems."
-                            : root.model-index == 1 ? "Slower, cleaner stems. The default."
-                            : "Cleanest vocals (BS-RoFormer), about 4x slower than Demucs FT. Downloads a 610 MB model the first time.";
+                        text: root.model-index == 0 ? "Highest quality. 1.8 GB. Slowest speed."
+                            : root.model-index == 1 ? "Better quality. 340 MB. Medium speed."
+                            : "Good quality. 85 MB. Fastest speed.";
                         color: Theme.text-tertiary;
                         font-size: Theme.text-xs;
                         wrap: word-wrap;
+                    }
+
+                    // Shown until the picked model is installed.
+                    if root.model-missing: Text {
+                        text: "Not installed yet. Click to set it up.";
+                        color: Theme.accent;
+                        font-size: Theme.text-xs;
+
+                        TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.open-deps(); }
+                        }
                     }
                 }
 

@@ -13,7 +13,8 @@ pub struct Config {
     pub output_format: OutputFormat,
     /// GPU backend preference.
     pub gpu_backend: GpuBackend,
-    /// Demucs model variant.
+    /// Which model separates the stems. Also decides which model's
+    /// dependency Tendril installs and keeps up to date.
     pub model_variant: ModelVariant,
     /// Root directory for stem output.
     pub output_dir: PathBuf,
@@ -51,11 +52,12 @@ pub enum GpuBackend {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ModelVariant {
+    /// Meta's Stem Fission v1-Small. It replaced the BS-RoFormer hybrid of
+    /// 1.6 and 1.7, so settings that still name that one land here.
+    #[serde(alias = "hybrid-roformer")]
+    StemFission,
     HtdemucsFineTuned,
     Htdemucs,
-    /// BS-RoFormer vocals + htdemucs_ft's other three specialists. Stored as
-    /// `hybrid-roformer`; the two Demucs names are unchanged.
-    HybridRoformer,
 }
 
 impl OutputFormat {
@@ -72,12 +74,12 @@ impl OutputFormat {
 }
 
 impl ModelVariant {
-    /// Map to demucs model name for the Python CLI. The hybrid model runs
-    /// its own script, but uses htdemucs_ft for its non-vocal stems.
-    pub const fn model_name(&self) -> &'static str {
+    /// The model name demucs's CLI takes, for the variants demucs runs.
+    pub const fn demucs_name(&self) -> Option<&'static str> {
         match self {
-            ModelVariant::HtdemucsFineTuned | ModelVariant::HybridRoformer => "htdemucs_ft",
-            ModelVariant::Htdemucs => "htdemucs",
+            ModelVariant::StemFission => None,
+            ModelVariant::HtdemucsFineTuned => Some("htdemucs_ft"),
+            ModelVariant::Htdemucs => Some("htdemucs"),
         }
     }
 }
@@ -87,7 +89,7 @@ impl Default for Config {
         Self {
             output_format: OutputFormat::Flac,
             gpu_backend: GpuBackend::Auto,
-            model_variant: ModelVariant::HtdemucsFineTuned,
+            model_variant: ModelVariant::StemFission,
             output_dir: AppDirs::default_output_dir(),
             preserve_full_mix: false,
             create_instrumental: true,
@@ -239,12 +241,12 @@ mod tests {
 
     #[test]
     fn model_variant_names_in_settings_file() {
-        // The two existing names must keep loading from old settings.toml
-        // files; the new one is stored as "hybrid-roformer".
+        // Names from older settings.toml files must keep loading: a file that
+        // doesn't parse is thrown out along with every other setting.
         for (name, variant) in [
             ("htdemucs-fine-tuned", ModelVariant::HtdemucsFineTuned),
             ("htdemucs", ModelVariant::Htdemucs),
-            ("hybrid-roformer", ModelVariant::HybridRoformer),
+            ("stem-fission", ModelVariant::StemFission),
         ] {
             let cfg: Config = toml::from_str(&format!("model_variant = \"{name}\"")).unwrap();
             assert_eq!(cfg.model_variant, variant);
@@ -254,5 +256,13 @@ mod tests {
                 "{saved}"
             );
         }
+
+        let cfg: Config = toml::from_str("model_variant = \"hybrid-roformer\"").unwrap();
+        assert_eq!(cfg.model_variant, ModelVariant::StemFission);
+        let saved = toml::to_string(&cfg).unwrap();
+        assert!(
+            saved.contains("model_variant = \"stem-fission\""),
+            "{saved}"
+        );
     }
 }

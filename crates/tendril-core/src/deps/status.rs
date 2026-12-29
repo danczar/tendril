@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 
+use crate::config::ModelVariant;
 use crate::dirs::AppDirs;
 
 /// A dependency Tendril manages (or, for ffmpeg, may borrow from the system).
@@ -7,6 +8,9 @@ use crate::dirs::AppDirs;
 pub enum Dep {
     Python,
     PyTorch,
+    /// Stem Fission's weights. Tracked only while it's the selected model.
+    StemFission,
+    /// Tracked only while a Demucs model is selected.
     Demucs,
     YtDlp,
     Deno,
@@ -15,9 +19,10 @@ pub enum Dep {
 
 impl Dep {
     /// Display order in the dependency panel.
-    pub const ALL: [Dep; 6] = [
+    pub const ALL: [Dep; 7] = [
         Dep::Python,
         Dep::PyTorch,
+        Dep::StemFission,
         Dep::Demucs,
         Dep::YtDlp,
         Dep::Deno,
@@ -28,6 +33,7 @@ impl Dep {
         match self {
             Dep::Python => "Python",
             Dep::PyTorch => "PyTorch",
+            Dep::StemFission => "Stem Fission",
             Dep::Demucs => "demucs",
             Dep::YtDlp => "yt-dlp",
             Dep::Deno => "Deno",
@@ -37,6 +43,21 @@ impl Dep {
 
     pub fn from_name(name: &str) -> Option<Dep> {
         Dep::ALL.into_iter().find(|d| d.name() == name)
+    }
+
+    /// The dependency a model runs on. Only the selected model's is shown,
+    /// installed and updated.
+    pub fn for_model(model: ModelVariant) -> Dep {
+        match model {
+            ModelVariant::StemFission => Dep::StemFission,
+            ModelVariant::HtdemucsFineTuned | ModelVariant::Htdemucs => Dep::Demucs,
+        }
+    }
+
+    /// Whether this is a dependency of `model`; everything but the other
+    /// models' own dependencies is.
+    pub fn used_by(self, model: ModelVariant) -> bool {
+        !matches!(self, Dep::StemFission | Dep::Demucs) || self == Dep::for_model(model)
     }
 }
 
@@ -48,7 +69,7 @@ pub enum DepState {
     /// A working system ffmpeg; never modified by Tendril.
     System,
     /// Installed, but not the version this Tendril release requires
-    /// (Python, PyTorch, managed ffmpeg). Fixed by Install/Repair.
+    /// (Python, PyTorch, managed ffmpeg, a too-old demucs). Fixed by Install/Repair.
     Mismatch,
     /// Not installed.
     Missing,
@@ -137,13 +158,8 @@ fn probe(dirs: &AppDirs, dep: Dep) -> DependencyStatus {
                 return s;
             }
             let torch = installed_package_version(&site, "torch");
-            let torchaudio = installed_package_version(&site, "torchaudio");
             if let Some(v) = &torch {
-                s.state = if bundle::matches_pin(v, bundle::TORCH_VERSION)
-                    && torchaudio
-                        .as_deref()
-                        .is_some_and(|ta| bundle::matches_pin(ta, bundle::TORCHAUDIO_VERSION))
-                {
+                s.state = if bundle::matches_pin(v, bundle::TORCH_VERSION) {
                     DepState::Installed
                 } else {
                     DepState::Mismatch
@@ -154,13 +170,28 @@ fn probe(dirs: &AppDirs, dep: Dep) -> DependencyStatus {
             }
             s
         }
+        Dep::StemFission => {
+            let models_dir = dirs.models_dir();
+            let mut s = DependencyStatus::new(dep, DepState::Missing);
+            if super::fission::installed(&models_dir) {
+                s.state = DepState::Installed;
+                s.version = Some(super::fission::MODEL_VERSION.into());
+                s.location = Some(super::fission::weights_dir(&models_dir));
+            }
+            s
+        }
         Dep::Demucs => {
             let site = bundle::site_packages_dir(dirs);
             let mut s = DependencyStatus::new(dep, DepState::Missing);
             if dirs.python_bin().exists()
                 && let Some(v) = installed_package_version(&site, "demucs")
             {
-                s.state = DepState::Installed;
+                s.state = if super::version_compare::at_least(&v, bundle::DEMUCS_MIN_VERSION) {
+                    DepState::Installed
+                } else {
+                    s.required_version = Some(bundle::DEMUCS_MIN_VERSION.into());
+                    DepState::Mismatch
+                };
                 s.version = Some(v);
                 let dir = site.join("demucs");
                 s.location = dir.is_dir().then_some(dir);

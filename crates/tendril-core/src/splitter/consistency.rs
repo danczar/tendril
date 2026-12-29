@@ -8,7 +8,7 @@ use crate::error::SplitterError;
 
 /// The projection script, run with the bundled Python via `python -c`.
 /// See the header comment in `consistency.py` for the math. The file only
-/// defines functions (the hybrid splitter reuses them), so the entry-point
+/// defines functions (the Stem Fission script reuses them), so the entry-point
 /// call is appended here.
 const SCRIPT: &str = concat!(include_str!("consistency.py"), "\nmain()\n");
 

@@ -20,7 +20,8 @@ use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock, mpsc, wat
 
 use super::demucs_bundle::{self, DemucsUpdate};
 use super::status::{Dep, DepState, DependencyStatus};
-use super::{deno, ffmpeg, update_check, version_compare, ytdlp};
+use super::{deno, ffmpeg, fission, remove, update_check, version_compare, ytdlp};
+use crate::config::ModelVariant;
 use crate::dirs::AppDirs;
 use crate::error::DependencyError;
 
@@ -46,12 +47,17 @@ pub enum Activity {
 /// Everything the UI needs to draw the dependency panel.
 #[derive(Debug, Clone)]
 pub struct DepsSnapshot {
+    /// Every dependency of the selected model, in display order.
     pub items: Vec<DependencyStatus>,
+    /// The selected model's own dependency; the other models' aren't listed.
+    pub model_dep: Dep,
     /// False until the first probe finishes.
     pub probed: bool,
     pub activity: Activity,
     /// An update check is in flight.
     pub checking: bool,
+    /// Something Tendril downloaded is on disk, whichever model it's for.
+    pub removable: bool,
 }
 
 impl DepsSnapshot {
@@ -67,11 +73,17 @@ impl DepsSnapshot {
     /// working ffmpeg and yt-dlp. Deno only makes yt-dlp more reliable, so a
     /// failed Deno install doesn't block jobs.
     pub fn ready(&self) -> bool {
-        [Dep::Python, Dep::PyTorch, Dep::Demucs]
+        [Dep::Python, Dep::PyTorch, self.model_dep]
             .into_iter()
             .all(|d| self.state(d) == DepState::Installed)
             && self.state(Dep::Ffmpeg) != DepState::Missing
             && self.state(Dep::YtDlp) != DepState::Missing
+    }
+
+    /// The selected model itself still has to be installed.
+    pub fn model_missing(&self) -> bool {
+        self.get(self.model_dep)
+            .is_some_and(DependencyStatus::needs_install)
     }
 
     /// Anything missing or at the wrong version.
@@ -97,17 +109,21 @@ impl DepsSnapshot {
 
 enum Op {
     /// Install everything missing or mismatched. `heavy` includes the
-    /// Python/PyTorch/demucs stack; without it only ffmpeg, yt-dlp and Deno, which
+    /// Python/PyTorch stack and the selected model; without it only ffmpeg, yt-dlp and Deno, which
     /// are small enough to fetch silently at startup.
     Install {
         heavy: bool,
     },
     Update(Dep),
     AutoUpdateYtdlp,
+    RemoveAll,
 }
 
 /// Mutable state behind the snapshot.
 struct Shared {
+    /// The model selected in the settings.
+    model: ModelVariant,
+    /// Every known dependency, whichever model is selected.
     probed: Vec<DependencyStatus>,
     probed_once: bool,
     latest: HashMap<Dep, String>,
@@ -117,6 +133,7 @@ struct Shared {
     held: HashMap<Dep, String>,
     activity: Activity,
     checking: bool,
+    removable: bool,
 }
 
 struct Inner {
@@ -138,16 +155,18 @@ pub struct DepsService {
 impl DepsService {
     /// Start the worker, probe what's installed, then silently fetch any
     /// missing ffmpeg/yt-dlp/Deno and run the daily yt-dlp update check.
-    pub fn start(dirs: AppDirs, rt: Handle) -> Self {
+    pub fn start(dirs: AppDirs, rt: Handle, model: ModelVariant) -> Self {
         // Superseded by live probing; nothing reads it any more.
         let _ = std::fs::remove_file(dirs.data_dir.join("versions.json"));
 
         let (ops, mut ops_rx) = mpsc::unbounded_channel();
         let (snapshot, _) = watch::channel(DepsSnapshot {
             items: Vec::new(),
+            model_dep: Dep::for_model(model),
             probed: false,
             activity: Activity::Idle,
             checking: false,
+            removable: false,
         });
         let inner = Arc::new(Inner {
             dirs,
@@ -157,6 +176,7 @@ impl DepsService {
             snapshot,
             gate: Arc::new(RwLock::new(())),
             shared: Mutex::new(Shared {
+                model,
                 probed: Vec::new(),
                 probed_once: false,
                 latest: HashMap::new(),
@@ -164,12 +184,15 @@ impl DepsService {
                 held: HashMap::new(),
                 activity: Activity::Idle,
                 checking: false,
+                removable: false,
             }),
         });
 
         let worker = inner.clone();
         rt.spawn(async move {
             worker.reprobe().await;
+            let dirs = worker.dirs.clone();
+            let _ = tokio::task::spawn_blocking(move || remove::finish(&dirs)).await;
             while let Some(op) = ops_rx.recv().await {
                 worker.run(op).await;
             }
@@ -189,6 +212,19 @@ impl DepsService {
         self.inner.snapshot.borrow().clone()
     }
 
+    /// Track a different model's dependency from now on. Nothing is
+    /// downloaded until the user asks for it.
+    pub fn set_model(&self, model: ModelVariant) {
+        {
+            let mut s = self.inner.shared();
+            if s.model == model {
+                return;
+            }
+            s.model = model;
+        }
+        self.inner.publish();
+    }
+
     /// Install or repair everything, including the Python stack.
     pub fn install(&self) {
         self.send(Op::Install { heavy: true });
@@ -199,21 +235,40 @@ impl DepsService {
         self.send(Op::Update(dep));
     }
 
-    /// Look up the latest demucs and yt-dlp versions. Runs alongside any
-    /// operation rather than queueing behind it.
+    /// Remove everything Tendril has downloaded, for every model. Waits for a
+    /// running job. Nothing is fetched again until the user installs, or the
+    /// next launch replaces the small tools.
+    pub fn remove_all(&self) {
+        self.send(Op::RemoveAll);
+    }
+
+    /// Disk space the downloads take, in bytes. Slow: call off the UI thread.
+    pub fn downloads_size(&self) -> u64 {
+        remove::size(&self.inner.dirs)
+    }
+
+    /// Look up the latest yt-dlp version, and demucs's if a Demucs model is
+    /// selected. Runs alongside any operation rather than queueing behind it.
     pub fn check_for_updates(&self) {
         let inner = self.inner.clone();
-        {
+        let uses_demucs = {
             let mut s = inner.shared();
             if s.checking {
                 return;
             }
             s.checking = true;
-        }
+            Dep::Demucs.used_by(s.model)
+        };
         inner.publish();
         self.inner.rt.spawn(async move {
             let (demucs, ytdlp) = tokio::join!(
-                update_check::demucs_latest(&inner.client),
+                async {
+                    if uses_demucs {
+                        update_check::demucs_latest(&inner.client).await
+                    } else {
+                        None
+                    }
+                },
                 update_check::ytdlp_latest(&inner.client),
             );
             {
@@ -262,6 +317,7 @@ impl Inner {
             let items = s
                 .probed
                 .iter()
+                .filter(|item| item.dep.used_by(s.model))
                 .cloned()
                 .map(|mut item| {
                     item.error = s.errors.get(&item.dep).cloned();
@@ -277,9 +333,11 @@ impl Inner {
                 .collect();
             DepsSnapshot {
                 items,
+                model_dep: Dep::for_model(s.model),
                 probed: s.probed_once,
                 activity: s.activity.clone(),
                 checking: s.checking,
+                removable: s.removable,
             }
         };
         self.snapshot.send_replace(snap);
@@ -310,13 +368,16 @@ impl Inner {
 
     async fn reprobe(&self) -> Vec<DependencyStatus> {
         let dirs = self.dirs.clone();
-        let items = tokio::task::spawn_blocking(move || super::status::probe_all(&dirs))
-            .await
-            .unwrap_or_default();
+        let (items, removable) = tokio::task::spawn_blocking(move || {
+            (super::status::probe_all(&dirs), remove::any(&dirs))
+        })
+        .await
+        .unwrap_or_default();
         {
             let mut s = self.shared();
             s.probed = items.clone();
             s.probed_once = true;
+            s.removable = removable;
         }
         self.publish();
         items
@@ -338,6 +399,7 @@ impl Inner {
             Op::Install { heavy } => self.install(heavy).await,
             Op::Update(dep) => self.update(dep).await,
             Op::AutoUpdateYtdlp => self.auto_update_ytdlp().await,
+            Op::RemoveAll => Some(self.remove_all().await),
         };
         self.finish(gate).await;
     }
@@ -355,6 +417,7 @@ impl Inner {
 
     async fn install(&self, heavy: bool) -> Option<OwnedRwLockWriteGuard<()>> {
         let items = self.reprobe().await;
+        let model = self.shared().model;
         let needs = |dep: Dep| {
             items
                 .iter()
@@ -364,11 +427,12 @@ impl Inner {
         let python = heavy && needs(Dep::Python);
         // A new Python has no packages, so everything above it follows.
         let torch = heavy && (python || needs(Dep::PyTorch));
-        let demucs = heavy && (torch || needs(Dep::Demucs));
+        let demucs = heavy && Dep::Demucs.used_by(model) && (torch || needs(Dep::Demucs));
+        let fission = heavy && Dep::StemFission.used_by(model) && needs(Dep::StemFission);
         let ffmpeg = needs(Dep::Ffmpeg);
         let ytdlp = needs(Dep::YtDlp);
         let deno = needs(Dep::Deno);
-        if !(python || torch || demucs || ffmpeg || ytdlp || deno) {
+        if !(python || torch || demucs || fission || ffmpeg || ytdlp || deno) {
             return None;
         }
 
@@ -379,6 +443,7 @@ impl Inner {
                 (Dep::Python, python),
                 (Dep::PyTorch, torch),
                 (Dep::Demucs, demucs),
+                (Dep::StemFission, fission),
                 (Dep::Ffmpeg, ffmpeg),
                 (Dep::YtDlp, ytdlp),
                 (Dep::Deno, deno),
@@ -412,7 +477,11 @@ impl Inner {
             );
         }
 
-        // The standalone tools don't depend on the Python stack.
+        // The rest doesn't depend on the Python stack.
+        if fission {
+            let result = fission::install(&self.client, &self.dirs.models_dir(), &progress).await;
+            self.record(Dep::StemFission, result);
+        }
         if ffmpeg {
             self.working(0.0, "Installing ffmpeg...");
             let result = ffmpeg::install_managed(&self.client, &self.dirs.bin_dir()).await;
@@ -464,8 +533,33 @@ impl Inner {
                 Some(gate)
             }
             // Pinned: changed only by Install/Repair.
-            Dep::Python | Dep::PyTorch | Dep::Deno | Dep::Ffmpeg => None,
+            Dep::Python | Dep::PyTorch | Dep::StemFission | Dep::Deno | Dep::Ffmpeg => None,
         }
+    }
+
+    async fn remove_all(&self) -> OwnedRwLockWriteGuard<()> {
+        let gate = self.exclusive().await;
+        self.working(0.0, "Removing downloads...");
+        let dirs = self.dirs.clone();
+        let failed = tokio::task::spawn_blocking(move || remove::all(&dirs))
+            .await
+            .unwrap_or_default();
+        tracing::info!("Removed all downloads ({} problems)", failed.len());
+        let mut s = self.shared();
+        s.errors.clear();
+        s.held.clear();
+        for (dep, e) in failed {
+            // Only the selected model's row is on screen.
+            let dep = if dep == Dep::StemFission {
+                Dep::for_model(s.model)
+            } else {
+                dep
+            };
+            s.errors
+                .insert(dep, format!("Couldn't remove everything: {e}"));
+        }
+        drop(s);
+        gate
     }
 
     async fn update_ytdlp(&self) {
@@ -566,44 +660,46 @@ mod tests {
         }
     }
 
-    fn snapshot(states: [DepState; 6]) -> DepsSnapshot {
+    fn snapshot(model: ModelVariant, states: [DepState; 6]) -> DepsSnapshot {
         DepsSnapshot {
             items: Dep::ALL
                 .into_iter()
+                .filter(|d| d.used_by(model))
                 .zip(states)
                 .map(|(d, s)| item(d, s))
                 .collect(),
+            model_dep: Dep::for_model(model),
             probed: true,
             activity: Activity::Idle,
             checking: false,
+            removable: false,
         }
     }
 
-    /// A job let in after an install must see the new status, not the old.
-    #[tokio::test]
-    async fn status_is_refreshed_before_waiting_jobs_run() {
-        let root = std::env::temp_dir().join(format!("tendril-gate-test-{}", std::process::id()));
-        let dirs = AppDirs {
-            config_dir: root.clone(),
-            data_dir: root.clone(),
-            cache_dir: root,
-        };
-        let (ops, _ops_rx) = mpsc::unbounded_channel();
-        let (snapshot_tx, _) = watch::channel(DepsSnapshot {
+    fn test_service(root: std::path::PathBuf, model: ModelVariant) -> DepsService {
+        let (ops, _) = mpsc::unbounded_channel();
+        let (snapshot, _) = watch::channel(DepsSnapshot {
             items: Vec::new(),
+            model_dep: Dep::for_model(model),
             probed: false,
             activity: Activity::Idle,
             checking: false,
+            removable: false,
         });
-        let service = DepsService {
+        DepsService {
             inner: Arc::new(Inner {
-                dirs,
+                dirs: AppDirs {
+                    config_dir: root.clone(),
+                    data_dir: root.clone(),
+                    cache_dir: root,
+                },
                 client: super::super::build_client(),
                 rt: Handle::current(),
                 ops,
-                snapshot: snapshot_tx,
+                snapshot,
                 gate: Arc::new(RwLock::new(())),
                 shared: Mutex::new(Shared {
+                    model,
                     probed: Vec::new(),
                     probed_once: false,
                     latest: HashMap::new(),
@@ -611,9 +707,17 @@ mod tests {
                     held: HashMap::new(),
                     activity: Activity::Idle,
                     checking: false,
+                    removable: false,
                 }),
             }),
-        };
+        }
+    }
+
+    /// A job let in after an install must see the new status, not the old.
+    #[tokio::test]
+    async fn status_is_refreshed_before_waiting_jobs_run() {
+        let root = std::env::temp_dir().join(format!("tendril-gate-test-{}", std::process::id()));
+        let service = test_service(root, ModelVariant::StemFission);
 
         let gate = service.inner.exclusive().await;
         let job = service.clone();
@@ -629,24 +733,89 @@ mod tests {
         assert!(!seen.busy());
     }
 
+    /// Removal waits for a running job, then leaves nothing installed.
+    #[tokio::test]
+    async fn remove_all_waits_for_jobs_then_reports_nothing_installed() {
+        let root = std::env::temp_dir().join(format!("tendril-rmall-test-{}", std::process::id()));
+        let service = test_service(root.clone(), ModelVariant::StemFission);
+        std::fs::create_dir_all(root.join("models/hub")).unwrap();
+        service.inner.reprobe().await;
+        assert!(service.snapshot().removable);
+
+        let job = service.job_guard().await;
+        let inner = service.inner.clone();
+        let removal = tokio::spawn(async move { inner.run(Op::RemoveAll).await });
+        let mut rx = service.subscribe();
+        rx.wait_for(|s| s.activity == Activity::Waiting)
+            .await
+            .unwrap();
+        assert!(root.join("models/hub").exists(), "removed during a job");
+
+        drop(job);
+        removal.await.unwrap();
+        let snap = service.snapshot();
+        assert!(!snap.removable && !snap.busy() && !snap.ready());
+        assert!(!root.join("models").exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Switching models swaps which model dependency is tracked, at once and
+    /// without another probe.
+    #[tokio::test]
+    async fn only_the_selected_models_dependency_is_tracked() {
+        let root = std::env::temp_dir().join(format!("tendril-model-test-{}", std::process::id()));
+        let service = test_service(root, ModelVariant::StemFission);
+        service.inner.shared().probed = Dep::ALL
+            .into_iter()
+            .map(|dep| match dep {
+                Dep::StemFission => item(dep, DepState::Missing),
+                _ => item(dep, DepState::Installed),
+            })
+            .collect();
+        service.inner.publish();
+
+        let snap = service.snapshot();
+        assert!(snap.get(Dep::Demucs).is_none());
+        assert!(!snap.ready() && snap.model_missing());
+
+        service.set_model(ModelVariant::Htdemucs);
+        let snap = service.snapshot();
+        assert!(snap.get(Dep::StemFission).is_none());
+        assert!(snap.get(Dep::Demucs).is_some());
+        assert!(snap.ready() && !snap.needs_install());
+    }
+
     #[test]
     fn readiness_accepts_system_ffmpeg_but_not_a_mismatched_torch() {
         use DepState::*;
-        let ok = snapshot([
-            Installed, Installed, Installed, Installed, Installed, System,
-        ]);
+        let model = ModelVariant::StemFission;
+        let ok = snapshot(
+            model,
+            [
+                Installed, Installed, Installed, Installed, Installed, System,
+            ],
+        );
         assert!(ok.ready());
         assert_eq!(ok.install_action(), None);
 
-        let no_deno = snapshot([Installed, Installed, Installed, Installed, Missing, System]);
+        let no_deno = snapshot(
+            model,
+            [Installed, Installed, Installed, Installed, Missing, System],
+        );
         assert!(no_deno.ready());
         assert!(no_deno.needs_install());
 
-        let bad_torch = snapshot([Installed, Mismatch, Installed, Installed, Installed, System]);
+        let bad_torch = snapshot(
+            model,
+            [Installed, Mismatch, Installed, Installed, Installed, System],
+        );
         assert!(!bad_torch.ready());
         assert_eq!(bad_torch.install_action(), Some("Repair Dependencies"));
 
-        let fresh = snapshot([Missing, Missing, Missing, Installed, Installed, Mismatch]);
+        let fresh = snapshot(
+            model,
+            [Missing, Missing, Missing, Installed, Installed, Mismatch],
+        );
         assert_eq!(fresh.install_action(), Some("Install Dependencies"));
     }
 }

@@ -747,10 +747,11 @@ fn connect_settings(window: &MainWindow, state: SharedState) {
             _ => tendril_core::config::GpuBackend::Auto,
         };
         s.config.model_variant = match w.get_model_index() {
-            0 => tendril_core::config::ModelVariant::Htdemucs,
-            2 => tendril_core::config::ModelVariant::HybridRoformer,
-            _ => tendril_core::config::ModelVariant::HtdemucsFineTuned,
+            1 => tendril_core::config::ModelVariant::HtdemucsFineTuned,
+            2 => tendril_core::config::ModelVariant::Htdemucs,
+            _ => tendril_core::config::ModelVariant::StemFission,
         };
+        s.deps.set_model(s.config.model_variant);
         s.config.preserve_full_mix = w.get_preserve_full_mix();
         s.config.create_instrumental = w.get_create_instrumental();
         s.config.target_lufs = w.get_target_lufs() as f32;
@@ -774,6 +775,16 @@ fn short_err(e: impl std::fmt::Display) -> String {
     }
 }
 
+/// Decimal units, as Finder shows them.
+fn format_size(bytes: u64) -> String {
+    let mb = bytes as f64 / 1e6;
+    if mb >= 1000.0 {
+        format!("{:.1} GB", mb / 1000.0)
+    } else {
+        format!("{} MB", mb.ceil())
+    }
+}
+
 fn connect_deps(window: &MainWindow, state: SharedState) {
     let deps = state.lock().deps.clone();
 
@@ -793,6 +804,28 @@ fn connect_deps(window: &MainWindow, state: SharedState) {
     {
         let deps = deps.clone();
         window.on_check_deps(move || deps.check_for_updates());
+    }
+
+    {
+        let deps = deps.clone();
+        window.on_remove_deps(move || deps.remove_all());
+    }
+
+    // Fill in how much space the removal would free. Counting takes a moment,
+    // so the confirmation shows without it first.
+    {
+        let deps = deps.clone();
+        let weak = window.as_weak();
+        window.on_measure_deps(move || {
+            if let Some(w) = weak.upgrade() {
+                w.set_deps_size("".into());
+            }
+            let (deps, weak) = (deps.clone(), weak.clone());
+            std::thread::spawn(move || {
+                let size = format_size(deps.downloads_size());
+                let _ = weak.upgrade_in_event_loop(move |w| w.set_deps_size(size.into()));
+            });
+        });
     }
 
     // Reveal a dependency's install location in the file browser.
@@ -856,7 +889,9 @@ fn apply_deps_snapshot(w: &MainWindow, snap: &DepsSnapshot) {
     w.set_deps_progress(progress);
     w.set_deps_action(snap.install_action().unwrap_or_default().into());
     w.set_deps_checking(snap.checking);
+    w.set_deps_removable(snap.removable);
     w.set_deps_attention(snap.probed && snap.needs_install());
+    w.set_model_missing(snap.probed && snap.model_missing());
 }
 
 fn connect_browse_output(window: &MainWindow, state: SharedState) {

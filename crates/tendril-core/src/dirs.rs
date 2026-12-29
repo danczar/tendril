@@ -52,12 +52,12 @@ impl AppDirs {
         self.data_dir.join("bin")
     }
 
-    /// Directory where demucs models are cached.
+    /// Directory where the separation models are stored.
     pub fn models_dir(&self) -> PathBuf {
         self.data_dir.join("models")
     }
 
-    /// Directory where the bundled demucs Python environment lives.
+    /// Directory where the bundled Python environment lives.
     pub fn demucs_dir(&self) -> PathBuf {
         self.data_dir.join("demucs")
     }

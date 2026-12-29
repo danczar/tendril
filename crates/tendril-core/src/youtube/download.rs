@@ -17,7 +17,7 @@ const RETRY_DELAY: Duration = Duration::from_secs(2);
 ///
 /// We keep a lossless copy of the decoded source so the optional preserved
 /// full mix never goes through a lossy→lossy reencode, and we pin 44.1 kHz
-/// to match Demucs's native rate so the full mix and instrumental line up.
+/// to match the models' native rate so the full mix and instrumental line up.
 ///
 /// YouTube sporadically answers a brand-new download link with 403. yt-dlp
 /// treats that as final, but running it again gets a new link that works, so

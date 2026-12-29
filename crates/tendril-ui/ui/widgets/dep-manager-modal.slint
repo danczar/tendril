@@ -20,16 +20,27 @@ export component DepManagerModal inherits Rectangle {
     in property <string> activity: "";
     in property <string> action: "";
     in property <bool> checking: false;
+    in property <bool> removable: false;
+    in property <string> downloads-size: "";
     callback install-deps();
     callback update-dep(string);
     callback open-dep-location(string);
+    callback measure-downloads();
+    callback remove-downloads();
     callback close();
+
+    // The "remove all downloads" confirmation is showing.
+    property <bool> confirming;
 
     // Detail for the hovered row, shown in a tooltip strip: its error if it
     // has one, otherwise its install path.
     property <string> hovered-detail;
     property <bool> hovered-is-error;
-    changed showing => { root.hovered-detail = ""; }
+    changed showing => {
+        root.hovered-detail = "";
+        root.confirming = false;
+    }
+    changed busy => { root.confirming = false; }
 
     width: 100%;
     height: 100%;
@@ -50,7 +61,11 @@ export component DepManagerModal inherits Rectangle {
             init => { self.focus(); }
             key-pressed(event) => {
                 if event.text == Key.Escape {
-                    root.close();
+                    if root.confirming {
+                        root.confirming = false;
+                    } else {
+                        root.close();
+                    }
                     accept
                 } else {
                     reject
@@ -296,7 +311,7 @@ export component DepManagerModal inherits Rectangle {
                 }
 
                 // Idle: Install / Repair, or a quiet "all ready" line
-                if !root.busy: Rectangle {
+                if !root.busy && !root.confirming: Rectangle {
                     height: 40px;
                     background: root.action == "" ? Theme.bg-surface
                               : action-touch.has-hover ? Theme.accent-hover
@@ -318,6 +333,89 @@ export component DepManagerModal inherits Rectangle {
                         clicked => {
                             if root.action != "" {
                                 root.install-deps();
+                            }
+                        }
+                    }
+                }
+
+                if !root.busy && !root.confirming && root.removable: Text {
+                    text: "Remove all downloads...";
+                    color: remove-touch.has-hover ? Theme.text-secondary : Theme.text-tertiary;
+                    font-size: Theme.text-xs;
+                    horizontal-alignment: center;
+                    animate color { duration: Theme.duration-fast; easing: ease-out; }
+
+                    remove-touch := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => {
+                            root.measure-downloads();
+                            root.confirming = true;
+                        }
+                    }
+                }
+
+                // Confirm removing every download
+                if !root.busy && root.confirming: VerticalLayout {
+                    spacing: Theme.space-4;
+
+                    Text {
+                        text: "Remove everything Tendril has downloaded"
+                            + (root.downloads-size != "" ? " (" + root.downloads-size + ")" : "")
+                            + "? That's Python, PyTorch, all models, and the bundled tools. "
+                            + "Your settings and songs are kept. "
+                            + "You'll need to download it all again to split a song.";
+                        color: Theme.text-secondary;
+                        font-size: Theme.text-sm;
+                        wrap: word-wrap;
+                    }
+
+                    HorizontalLayout {
+                        spacing: Theme.space-3;
+
+                        Rectangle {
+                            height: 40px;
+                            horizontal-stretch: 1;
+                            background: cancel-touch.has-hover ? Theme.border-default : Theme.bg-surface;
+                            border-radius: Theme.radius-sm;
+                            animate background { duration: Theme.duration-fast; easing: ease-out; }
+
+                            Text {
+                                text: "Cancel";
+                                color: Theme.text-primary;
+                                font-size: Theme.text-base;
+                                font-weight: 600;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+
+                            cancel-touch := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.confirming = false; }
+                            }
+                        }
+
+                        Rectangle {
+                            height: 40px;
+                            horizontal-stretch: 1;
+                            background: confirm-touch.has-hover ? Theme.stage-error.brighter(15%) : Theme.stage-error;
+                            border-radius: Theme.radius-sm;
+                            animate background { duration: Theme.duration-fast; easing: ease-out; }
+
+                            Text {
+                                text: "Remove";
+                                color: Theme.bg-base;
+                                font-size: Theme.text-base;
+                                font-weight: 600;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+
+                            confirm-touch := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    root.confirming = false;
+                                    root.remove-downloads();
+                                }
                             }
                         }
                     }

@@ -71,6 +71,9 @@ pub enum YoutubeError {
     #[error("search failed: {0}")]
     Search(String),
 
+    #[error("{0}")]
+    Link(String),
+
     #[error("download failed for {url}: {message}")]
     Download { url: String, message: String },
 

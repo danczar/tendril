@@ -1,5 +1,5 @@
-//! The managed Python environment demucs runs in: python-build-standalone,
-//! a pinned PyTorch, and a floating demucs.
+//! The managed Python environment the models run in: python-build-standalone,
+//! a pinned PyTorch, and (when a Demucs model is selected) a floating demucs.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -15,20 +15,25 @@ pub type Progress<'a> = &'a (dyn Fn(f32, &str) + Send + Sync);
 pub(crate) const PYTHON_VERSION: &str = "3.13.12";
 const PYTHON_BUILD_TAG: &str = "20260203";
 
-/// Pinned PyTorch / torchaudio versions.
+/// Pinned PyTorch version.
 ///
-/// These are deliberately pinned rather than floating. torchaudio >= 2.9 routes
-/// all audio I/O through `torchcodec`, which loads ffmpeg **shared libraries**
-/// at runtime — making demucs depend on whatever ffmpeg the host happens to
-/// have installed (and break when, say, a `brew upgrade` bumps it to an
-/// unsupported major or removes a linked dylib). 2.7.x is the last line that
-/// uses torchaudio's native `soundfile` (libsndfile) backend for WAV I/O, which
-/// is fully self-contained and needs no ffmpeg at all.
+/// Pinned rather than floating so every install runs the version this release
+/// was tested with. demucs itself floats (see `update_demucs`), but every pip
+/// run is constrained to this version so a demucs install can never move it.
 ///
-/// demucs itself floats (see `update_demucs`), but every pip run is
-/// constrained to these versions so a demucs install can never move PyTorch.
-pub(crate) const TORCH_VERSION: &str = "2.7.1";
-pub(crate) const TORCHAUDIO_VERSION: &str = "2.7.1";
+/// torchaudio is deliberately not installed. From 2.9 on it does audio I/O
+/// through `torchcodec`, which needs ffmpeg *shared libraries* from the host.
+/// Neither Stem Fission nor demucs (since 4.1) uses it to separate.
+///
+/// Windows and Linux stay on the CUDA 12.6 builds, which still support older
+/// NVIDIA cards and drivers; 2.14 is the last PyTorch published for them.
+#[cfg(target_os = "macos")]
+pub(crate) const TORCH_VERSION: &str = "2.16.0";
+#[cfg(not(target_os = "macos"))]
+pub(crate) const TORCH_VERSION: &str = "2.14.1";
+
+/// Oldest demucs that works without torchaudio.
+pub(crate) const DEMUCS_MIN_VERSION: &str = "4.1.0";
 
 /// How long the post-update `import demucs` check may take. The first import
 /// loads torch, which can take a while on a cold disk.
@@ -71,7 +76,7 @@ pub(crate) fn site_packages_dir(dirs: &AppDirs) -> PathBuf {
 }
 
 /// True when an installed version satisfies a pin. CUDA wheels carry a
-/// local suffix, e.g. "2.7.1+cu126".
+/// local suffix, e.g. "2.14.1+cu126".
 pub(crate) fn matches_pin(version: &str, pin: &str) -> bool {
     version == pin
         || version
@@ -111,7 +116,7 @@ fn python_download_url() -> String {
 /// The archive is extracted into a staging folder and renamed into place
 /// only once complete, so a failed or interrupted install never leaves a
 /// half-extracted Python that looks installed. Replacing Python also drops
-/// every installed package, so callers reinstall PyTorch and demucs after.
+/// every installed package, so callers reinstall what they need after.
 pub async fn install_python(
     client: &reqwest::Client,
     dirs: &AppDirs,
@@ -205,47 +210,61 @@ pub async fn install_python(
     Ok(())
 }
 
-/// Install the pinned PyTorch + torchaudio, plus the soundfile backend.
+/// Install the pinned PyTorch, plus soundfile for reading and writing WAVs.
 ///
 /// On Windows/Linux, installs CUDA-enabled PyTorch which falls back to CPU if
 /// no GPU is present. On macOS, installs the default (MPS-capable) build from
-/// PyPI. torchcodec is intentionally NOT installed — see `TORCH_VERSION`.
+/// PyPI. torchaudio is intentionally NOT installed — see `TORCH_VERSION`.
 pub async fn install_torch(dirs: &AppDirs, progress: Progress<'_>) -> Result<(), DependencyError> {
     let python_bin = dirs.python_bin();
     let torch = format!("torch=={TORCH_VERSION}");
-    let torchaudio = format!("torchaudio=={TORCHAUDIO_VERSION}");
-    progress(0.35, "Installing PyTorch (this may take a few minutes)...");
 
-    if cfg!(target_os = "macos") {
-        tracing::info!("Installing {torch} + {torchaudio} from PyPI (macOS)");
-        pip_install(&python_bin, &[&torch, &torchaudio], progress, 0.4).await?;
-    } else {
-        let index_url = "https://download.pytorch.org/whl/cu126";
-        tracing::info!("Installing CUDA-enabled {torch} + {torchaudio} from {index_url}");
-        pip_install(
+    // PyTorch goes last: it's what the status probe looks for, so a failure
+    // here can't leave the stack looking complete.
+    progress(0.35, "Installing soundfile...");
+    pip(&python_bin, &["install", "soundfile"], progress, 0.35).await?;
+
+    // Older Tendril releases installed torchaudio, which is built against one
+    // exact PyTorch and would be broken by this one.
+    let site = site_packages_dir(dirs);
+    if super::status::installed_package_version(&site, "torchaudio").is_some() {
+        pip(
             &python_bin,
-            &[&torch, &torchaudio, "--index-url", index_url],
+            &["uninstall", "-y", "torchaudio"],
             progress,
-            0.4,
+            0.35,
         )
         .await?;
     }
 
-    // soundfile (libsndfile) is torchaudio's WAV backend and replaces
-    // torchcodec entirely. From PyPI — the CUDA index doesn't carry it.
-    pip_install(&python_bin, &["soundfile"], progress, 0.7).await
+    progress(0.4, "Installing PyTorch (this may take a few minutes)...");
+    if cfg!(target_os = "macos") {
+        tracing::info!("Installing {torch} from PyPI (macOS)");
+        pip(&python_bin, &["install", &torch], progress, 0.4).await
+    } else {
+        let index_url = "https://download.pytorch.org/whl/cu126";
+        tracing::info!("Installing CUDA-enabled {torch} from {index_url}");
+        pip(
+            &python_bin,
+            &["install", &torch, "--index-url", index_url],
+            progress,
+            0.4,
+        )
+        .await
+    }
 }
 
 /// Install the newest demucs that works with the pinned PyTorch.
 ///
-/// The constraints file holds torch and torchaudio at their pins, so pip
-/// picks the newest demucs compatible with them rather than moving PyTorch.
+/// The constraints file holds torch at its pin, so pip picks the newest
+/// demucs compatible with it rather than moving PyTorch.
 pub async fn install_demucs(dirs: &AppDirs, progress: Progress<'_>) -> Result<(), DependencyError> {
     progress(0.75, "Installing demucs...");
     let constraints = write_constraints(dirs).await?;
-    pip_install(
+    let demucs = format!("demucs>={DEMUCS_MIN_VERSION}");
+    pip(
         &dirs.python_bin(),
-        &["demucs", "soundfile", "-c", &constraints],
+        &["install", &demucs, "soundfile", "-c", &constraints],
         progress,
         0.75,
     )
@@ -281,9 +300,9 @@ pub async fn update_demucs(
     let constraints = write_constraints(dirs).await?;
 
     progress(0.0, "Updating demucs...");
-    pip_install(
+    pip(
         &python_bin,
-        &["--upgrade", "demucs", "-c", &constraints],
+        &["install", "--upgrade", "demucs", "-c", &constraints],
         progress,
         0.0,
     )
@@ -306,8 +325,13 @@ pub async fn update_demucs(
         tracing::warn!("demucs {now} failed its import check, rolling back to {prev}: {why}");
         progress(0.0, &format!("Rolling back to demucs {prev}..."));
         let pinned = format!("demucs=={prev}");
-        let rollback =
-            pip_install(&python_bin, &[&pinned, "-c", &constraints], progress, 0.0).await;
+        let rollback = pip(
+            &python_bin,
+            &["install", &pinned, "-c", &constraints],
+            progress,
+            0.0,
+        )
+        .await;
         let tail = match rollback {
             Ok(()) => format!("rolled back to {prev}"),
             Err(e) => format!("rollback to {prev} also failed: {e}"),
@@ -323,10 +347,10 @@ pub async fn update_demucs(
     })
 }
 
-/// Write the pip constraints file that holds PyTorch at its pins.
+/// Write the pip constraints file that holds PyTorch at its pin.
 async fn write_constraints(dirs: &AppDirs) -> Result<String, DependencyError> {
     let path = dirs.demucs_dir().join("constraints.txt");
-    let body = format!("torch=={TORCH_VERSION}\ntorchaudio=={TORCHAUDIO_VERSION}\n");
+    let body = format!("torch=={TORCH_VERSION}\n");
     tokio::fs::write(&path, body)
         .await
         .map_err(DependencyError::Extract)?;
@@ -351,16 +375,16 @@ async fn smoke_test(python_bin: &Path) -> Result<(), String> {
     }
 }
 
-/// Run `python -m pip install ...`, streaming output to the debug log and
+/// Run `python -m pip <args>` (the first is the subcommand), streaming output to the debug log and
 /// forwarding "Collecting"/"Downloading" lines as progress so the UI doesn't
 /// look frozen during the multi-minute torch install.
-async fn pip_install(
+async fn pip(
     python_bin: &Path,
     args: &[&str],
     progress: Progress<'_>,
     fraction: f32,
 ) -> Result<(), DependencyError> {
-    let mut full_args = vec!["-m", "pip", "install", "--no-input"];
+    let mut full_args = vec!["-m", "pip", "--no-input"];
     full_args.extend_from_slice(args);
 
     let mut child = crate::process::command(python_bin)
@@ -406,7 +430,7 @@ async fn pip_install(
 
     if !status.success() {
         return Err(DependencyError::Install(format!(
-            "pip install {} failed: {}",
+            "pip {} failed: {}",
             args.join(" "),
             stderr_buf.trim()
         )));

@@ -1,8 +1,8 @@
-# Mixture-consistency projection for Demucs stems.
+# Mixture-consistency projection for separated stems.
 #
 # Usage: python -c <this file + "main()"> <mix> <vocals> <drums> <bass> <other>
 #
-# The Rust side appends the main() call, so the hybrid splitter can include
+# The Rust side appends the main() call, so the Stem Fission splitter can include
 # this file as a library and reuse project() without running main().
 #
 # Demucs's stems don't sum back to the mix exactly (htdemucs_ft, a bag of four
@@ -24,18 +24,19 @@ import sys
 import numpy as np
 import soundfile as sf
 import torch
-from demucs.audio import AudioFile
 
-N_FFT = 4096
-HOP = N_FFT // 4
+# Prefixed because fission.py shares a namespace with this file and with the
+# model, which has an N_FFT of its own.
+PROJECT_N_FFT = 4096
+PROJECT_HOP = PROJECT_N_FFT // 4
 # Work in ~60 s chunks so memory stays flat on long tracks. The projection is
 # local to each STFT bin, so processing a chunk with a margin of a few frames
 # on each side and keeping only its center gives the same result as doing the
-# whole track at once. Both are whole multiples of HOP so every chunk's frames
+# whole track at once. Both are whole multiples of PROJECT_HOP so every chunk's frames
 # land on the same grid as the whole track's; an off-grid chunk would project
 # slightly different frames.
-CHUNK = HOP * 2584  # ~60 s at 44.1 kHz
-MARGIN = N_FFT * 2
+CHUNK = PROJECT_HOP * 2584  # ~60 s at 44.1 kHz
+MARGIN = PROJECT_N_FFT * 2
 EPS = 1e-10
 
 
@@ -52,7 +53,7 @@ def project_chunk(x, stems, window):
     length = x.shape[-1]
 
     def stft(sig):
-        return torch.stft(sig, N_FFT, HOP, window=window, return_complex=True)
+        return torch.stft(sig, PROJECT_N_FFT, PROJECT_HOP, window=window, return_complex=True)
 
     spec = [stft(s) for s in stems]
     residual = stft(x) - sum(spec)
@@ -62,7 +63,7 @@ def project_chunk(x, stems, window):
     out = []
     for s, p in zip(spec, power):
         w = torch.where(silent, torch.full_like(p, 1.0 / len(spec)), p / (total + EPS))
-        out.append(torch.istft(s + w * residual, N_FFT, HOP, window=window, length=length))
+        out.append(torch.istft(s + w * residual, PROJECT_N_FFT, PROJECT_HOP, window=window, length=length))
     return torch.stack(out)
 
 
@@ -70,7 +71,7 @@ def project(mix, stems):
     """Project stems (K, C, T) onto mix (C, T); returns float32 (K, C, T)
     whose sum equals mix to float precision. Works for any K."""
     length = mix.shape[-1]
-    window = torch.hann_window(N_FFT)
+    window = torch.hann_window(PROJECT_N_FFT)
     x_all = torch.from_numpy(np.ascontiguousarray(mix, dtype=np.float32))
     s_all = torch.from_numpy(np.ascontiguousarray(stems, dtype=np.float32))
     out = np.empty(s_all.shape, dtype=np.float32)
@@ -87,6 +88,8 @@ def project(mix, stems):
 
 
 def main():
+    from demucs.audio import AudioFile
+
     mix_path, *stem_paths = sys.argv[1:]
     if len(stem_paths) != 4:
         sys.exit("expected <mix> <vocals> <drums> <bass> <other>")

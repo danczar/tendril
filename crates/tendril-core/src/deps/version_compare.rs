@@ -52,6 +52,25 @@ pub fn version_eq_normalized(installed: &str, latest: &str) -> bool {
         })
 }
 
+/// Whether `version` is `minimum` or newer, by numeric segments. Suffixes
+/// like `rc1` are ignored, and a missing segment counts as 0.
+pub fn at_least(version: &str, minimum: &str) -> bool {
+    let segments = |s: &str| -> Vec<u64> {
+        normalize(s)
+            .split('.')
+            .map(|seg| {
+                let digits = seg.find(|c: char| !c.is_ascii_digit()).unwrap_or(seg.len());
+                seg[..digits].parse().unwrap_or(0)
+            })
+            .collect()
+    };
+    let (mut a, mut b) = (segments(version), segments(minimum));
+    let len = a.len().max(b.len());
+    a.resize(len, 0);
+    b.resize(len, 0);
+    a >= b
+}
+
 /// Convenience: compare an `Option<&str>` installed version against a
 /// known-Some latest. Returns true only if installed is Some and equal.
 pub fn opt_version_eq(installed: Option<&str>, latest: &str) -> bool {
@@ -102,5 +121,15 @@ mod tests {
     fn opt_version_eq_handles_none() {
         assert!(!opt_version_eq(None, "1.2.3"));
         assert!(opt_version_eq(Some("v1.2.3"), "1.2.3"));
+    }
+
+    #[test]
+    fn at_least_orders_numerically() {
+        assert!(at_least("4.1.0", "4.1.0"));
+        assert!(at_least("4.1", "4.1.0"));
+        assert!(at_least("4.10.0", "4.2.0"));
+        assert!(at_least("5.0.0rc1", "4.1.0"));
+        assert!(!at_least("4.0.1", "4.1.0"));
+        assert!(!at_least("4", "4.1.0"));
     }
 }

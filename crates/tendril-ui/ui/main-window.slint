@@ -36,7 +36,7 @@ export component MainWindow inherits Window {
     // ── Settings state ──
     in-out property <int> format-index: 1;
     in-out property <int> gpu-index: 0;
-    in-out property <int> model-index: 1;
+    in-out property <int> model-index: 0;
     in-out property <string> output-dir: "";
     in-out property <bool> settings-visible: false;
     in-out property <bool> preserve-full-mix: false;
@@ -53,8 +53,13 @@ export component MainWindow inherits Window {
     // or "" when everything is installed.
     in property <string> deps-action: "";
     in property <bool> deps-checking: false;
+    // Anything Tendril downloaded is on disk, and its size ("" until counted).
+    in property <bool> deps-removable: false;
+    in property <string> deps-size: "";
     // Something is missing or needs repair: dot on the toolbar icon.
     in property <bool> deps-attention: false;
+    // The model picked in the settings isn't installed yet.
+    in property <bool> model-missing: false;
 
     // ── Drop state ──
     in-out property <bool> drop-hovering: false;
@@ -77,6 +82,8 @@ export component MainWindow inherits Window {
     callback update-dep(string);
     callback open-dep-location(string);
     callback check-deps();
+    callback measure-deps();
+    callback remove-deps();
     callback browse-output-dir();
     callback file-dropped(string);
 
@@ -302,12 +309,18 @@ export component MainWindow inherits Window {
         format-index <=> root.format-index;
         gpu-index <=> root.gpu-index;
         model-index <=> root.model-index;
+        model-missing: root.model-missing;
         output-dir <=> root.output-dir;
         preserve-full-mix <=> root.preserve-full-mix;
         create-instrumental <=> root.create-instrumental;
         target-lufs <=> root.target-lufs;
         settings-changed => { root.settings-changed(); }
         browse-output-dir => { root.browse-output-dir(); }
+        open-deps => {
+            root.settings-visible = false;
+            root.deps-visible = true;
+            root.check-deps();
+        }
         close => { root.settings-visible = false; }
     }
 
@@ -320,7 +333,11 @@ export component MainWindow inherits Window {
         activity: root.deps-activity;
         action: root.deps-action;
         checking: root.deps-checking;
+        removable: root.deps-removable;
+        downloads-size: root.deps-size;
         install-deps => { root.install-deps(); }
+        measure-downloads => { root.measure-deps(); }
+        remove-downloads => { root.remove-deps(); }
         update-dep(name) => { root.update-dep(name); }
         open-dep-location(name) => { root.open-dep-location(name); }
         close => { root.deps-visible = false; }

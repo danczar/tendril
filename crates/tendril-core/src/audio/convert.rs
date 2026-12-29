@@ -8,7 +8,7 @@ use crate::error::AudioError;
 /// The lossless formats are pinned to 16-bit. Without an explicit sample
 /// format ffmpeg inherits the input's, which would silently promote outputs
 /// to 24-bit whenever the source is deeper — the normalized intermediate is
-/// 24-bit precisely so gain isn't requantized before Demucs, and that depth
+/// 24-bit precisely so gain isn't requantized before separation, and that depth
 /// has no business leaking into the delivered files. ffmpeg's resampler
 /// applies triangular dither on the 24→16 reduction by default.
 ///

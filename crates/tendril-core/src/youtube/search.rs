@@ -4,6 +4,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 pub use rustypipe::client::RustyPipe;
+use rustypipe::error::{Error as RustyPipeError, ExtractionError};
 use rustypipe::model::TrackItem;
 
 /// A single YouTube Music search result.
@@ -49,10 +50,23 @@ pub fn client(storage_dir: &Path) -> Result<RustyPipe, crate::error::YoutubeErro
 /// Queries tracks and videos separately (each tab includes duration data
 /// that the combined endpoint omits) and interleaves the results,
 /// deduplicating by video ID.
+///
+/// A YouTube link instead returns just the video it points to. Searching for
+/// the link as text often finds unrelated videos.
 pub async fn search(
     rp: &RustyPipe,
     query: &str,
 ) -> Result<Vec<SearchResult>, crate::error::YoutubeError> {
+    match parse_link(query) {
+        Some(Link::Video(id)) => return Ok(vec![lookup(rp, &id).await?]),
+        Some(Link::Other) => {
+            return Err(crate::error::YoutubeError::Link(
+                "that YouTube link isn't for a single video".into(),
+            ));
+        }
+        None => {}
+    }
+
     let q = rp.query();
 
     let (tracks, videos) =
@@ -102,6 +116,71 @@ pub async fn search(
     Ok(items)
 }
 
+/// Look up one video. YouTube Music's details give the same title and artist
+/// as its search does, so the output folder name matches either way.
+async fn lookup(
+    rp: &RustyPipe,
+    video_id: &str,
+) -> Result<SearchResult, crate::error::YoutubeError> {
+    match rp.query().music_details(video_id).await {
+        Ok(details) => Ok(map_track_item(details.track)),
+        Err(RustyPipeError::Extraction(ExtractionError::NotFound { .. })) => Err(
+            crate::error::YoutubeError::Link("no video found at that YouTube link".into()),
+        ),
+        Err(e) => Err(crate::error::YoutubeError::Link(format!(
+            "couldn't look up that YouTube link: {e}"
+        ))),
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Link {
+    /// A link to one video, which may also name a playlist or a start time.
+    Video(String),
+    /// A YouTube link with no usable video ID, such as a playlist or channel.
+    Other,
+}
+
+/// Recognize a YouTube link, with or without `https://`. `None` means the
+/// text is an ordinary search.
+fn parse_link(text: &str) -> Option<Link> {
+    let text = text.trim();
+    if text.contains(char::is_whitespace) {
+        return None;
+    }
+    let url = if text.contains("://") {
+        reqwest::Url::parse(text)
+    } else {
+        reqwest::Url::parse(&format!("https://{text}"))
+    }
+    .ok()?;
+
+    let mut path = url.path_segments()?;
+    let id = match url.host_str()? {
+        "youtu.be" | "www.youtu.be" => path.next().map(str::to_owned),
+        "youtube.com"
+        | "www.youtube.com"
+        | "m.youtube.com"
+        | "music.youtube.com"
+        | "www.youtube-nocookie.com" => match path.next() {
+            Some("shorts" | "live" | "embed" | "v") => path.next().map(str::to_owned),
+            Some("watch") => url
+                .query_pairs()
+                .find(|(key, _)| key == "v")
+                .map(|(_, id)| id.into_owned()),
+            _ => None,
+        },
+        _ => return None,
+    };
+    let is_id = |id: &String| {
+        id.len() == 11
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    };
+    Some(id.filter(is_id).map_or(Link::Other, Link::Video))
+}
+
 fn map_track_item(t: TrackItem) -> SearchResult {
     let channel = t
         .artists
@@ -132,4 +211,57 @@ pub async fn autocomplete(
         .search_suggestion(partial)
         .await
         .map_err(|e| crate::error::YoutubeError::Search(e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn video_links_give_the_video_id() {
+        for link in [
+            "https://www.youtube.com/watch?v=9bZkp7q19f0",
+            "  https://www.youtube.com/watch?v=9bZkp7q19f0\n",
+            "https://www.youtube.com/watch?list=PL123&v=9bZkp7q19f0&t=10s",
+            "http://m.youtube.com/watch?v=9bZkp7q19f0",
+            "https://music.youtube.com/watch?v=9bZkp7q19f0&si=abc",
+            "https://youtu.be/9bZkp7q19f0?si=abc",
+            "https://WWW.YouTube.com/shorts/9bZkp7q19f0",
+            "https://www.youtube.com/live/9bZkp7q19f0",
+            "https://www.youtube.com/embed/9bZkp7q19f0",
+            "youtube.com/watch?v=9bZkp7q19f0",
+            "youtu.be/9bZkp7q19f0",
+        ] {
+            let expected = Some(Link::Video("9bZkp7q19f0".into()));
+            assert_eq!(parse_link(link), expected, "{link}");
+        }
+    }
+
+    #[test]
+    fn other_youtube_links_are_not_searched_for() {
+        for link in [
+            "https://www.youtube.com/playlist?list=PL123",
+            "https://www.youtube.com/@officialpsy",
+            "https://www.youtube.com/watch?v=short",
+            "https://youtu.be/",
+        ] {
+            assert_eq!(parse_link(link), Some(Link::Other), "{link}");
+        }
+    }
+
+    #[test]
+    fn ordinary_searches_are_left_alone() {
+        for query in [
+            "",
+            "gangnam style",
+            "9bZkp7q19f0",
+            "AC/DC",
+            "will.i.am",
+            "youtube.com theme song",
+            "https://example.com/watch?v=9bZkp7q19f0",
+            "https://notyoutube.com/watch?v=9bZkp7q19f0",
+        ] {
+            assert_eq!(parse_link(query), None, "{query}");
+        }
+    }
 }

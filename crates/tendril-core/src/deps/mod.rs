@@ -1,10 +1,13 @@
 //! External tools Tendril depends on: a managed Python environment (Python,
-//! PyTorch, demucs), yt-dlp, the Deno it runs JavaScript with, and ffmpeg
-//! (managed, or the user's own).
+//! PyTorch), the selected separation model, yt-dlp, the Deno it runs
+//! JavaScript with, and ffmpeg (managed, or the user's own).
 //!
 //! Update policy:
 //! - Python and PyTorch are pinned per Tendril release; a mismatch is shown
-//!   as "Repair". PyTorch is pinned because moving it has broken audio I/O.
+//!   as "Repair".
+//! - Only the model selected in the settings is tracked: Stem Fission's
+//!   weights, or the demucs package. The other's files are left alone.
+//! - Stem Fission is pinned, code and weights together.
 //! - demucs floats, but every pip run holds PyTorch at its pin, and an
 //!   update that doesn't load is rolled back.
 //! - yt-dlp floats and updates itself daily, since YouTube changes break
@@ -18,7 +21,9 @@
 pub mod demucs_bundle;
 pub mod deno;
 pub mod ffmpeg;
+pub mod fission;
 pub mod github_release;
+mod remove;
 pub mod service;
 pub mod status;
 pub mod update_check;

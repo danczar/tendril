@@ -5,7 +5,7 @@ use crate::error::AudioError;
 use super::loudnorm::{self, LoudnormMeasurement};
 
 /// Sample rate to fall back on when ffprobe can't report the input's rate.
-/// Matches the rate yt-dlp downloads at and Demucs's native rate.
+/// Matches the rate yt-dlp downloads at and the models' native rate.
 const FALLBACK_SAMPLE_RATE: u32 = 44_100;
 
 /// ffprobe arguments that print just the first audio stream's sample rate.
@@ -72,7 +72,7 @@ pub async fn normalize(
         // Keep the source's own rate, whatever the filter chain does.
         .args(["-ar", &sample_rate.to_string()])
         // 24-bit so the post-gain signal isn't requantized back onto the
-        // source's 16-bit grid before Demucs ever sees it. compression_level 0
+        // source's 16-bit grid before the model ever sees it. compression_level 0
         // keeps the encode fast — this file is a temp intermediate.
         .args([
             "-c:a",

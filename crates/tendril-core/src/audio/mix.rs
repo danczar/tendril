@@ -6,7 +6,7 @@ use crate::error::AudioError;
 /// Build the ffmpeg `-filter_complex` value used by `create_instrumental`.
 ///
 /// `normalize=0` is the critical bit: it disables `amix`'s default 1/N divisor
-/// and produces a true sample-accurate sum, which is what Demucs stems require
+/// and produces a true sample-accurate sum, which is what separated stems require
 /// (vocals+drums+bass+other == original source). Without it, the instrumental
 /// would be attenuated by 20*log10(3) ≈ 9.54 dB versus a true sum. Requires
 /// ffmpeg >= 4.4; the bundled binary is well past that.
@@ -67,7 +67,7 @@ mod tests {
     #[test]
     fn instrumental_filter_disables_amix_normalization() {
         // The default amix=inputs=N divides the sum by N, which would attenuate
-        // the instrumental by ~9.54 dB versus a true sum of the three demucs
+        // the instrumental by ~9.54 dB versus a true sum of the three
         // stems. normalize=0 is what restores the sample-accurate sum.
         let filter = instrumental_filter();
         assert!(

@@ -21,6 +21,7 @@ fn main() -> Result<()> {
         std::thread::spawn(move || {
             use tendril_core::pipeline::sweep;
             sweep::sweep_stale(&dirs.cache_dir, &dirs.models_dir(), sweep::MIN_AGE);
+            sweep::remove_retired_model(&dirs.models_dir());
         });
     }
 
@@ -33,7 +34,11 @@ fn main() -> Result<()> {
 
     // Probes installed dependencies, then silently fetches missing
     // ffmpeg/yt-dlp/Deno and runs the daily yt-dlp update check.
-    let deps = tendril_core::deps::DepsService::start(dirs.clone(), rt.handle().clone());
+    let deps = tendril_core::deps::DepsService::start(
+        dirs.clone(),
+        rt.handle().clone(),
+        config.model_variant,
+    );
 
     // Build shared state
     let shared = state::create_shared_state(config, dirs, yt, deps.clone());
@@ -66,9 +71,9 @@ fn main() -> Result<()> {
             _ => 0,
         });
         window.set_model_index(match state.config.model_variant {
-            tendril_core::config::ModelVariant::Htdemucs => 0,
+            tendril_core::config::ModelVariant::StemFission => 0,
             tendril_core::config::ModelVariant::HtdemucsFineTuned => 1,
-            tendril_core::config::ModelVariant::HybridRoformer => 2,
+            tendril_core::config::ModelVariant::Htdemucs => 2,
         });
         window.set_preserve_full_mix(state.config.preserve_full_mix);
         window.set_create_instrumental(state.config.create_instrumental);

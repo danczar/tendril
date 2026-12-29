@@ -7,7 +7,7 @@ APP_DIR="$ROOT/target/bundle/Tendril.app"
 CONTENTS="$APP_DIR/Contents"
 
 # Apple Silicon only: PyTorch stopped shipping Intel macOS wheels after 2.2,
-# so the managed demucs environment can't be installed on Intel Macs.
+# so the managed Python environment can't be installed on Intel Macs.
 echo "==> Building release binary (arm64)..."
 cargo build --release --target aarch64-apple-darwin
 
